@@ -1,12 +1,15 @@
 import { providerFailureKind } from "@zenmux/rosetta-ai/rawroute"
 
 const MAX_DISPATCHES = 24
+// Never burn all 24 dispatches on one credential/target (P1: invalid key
+// retried 24x over ~83s). Quota-probe patience stays, bounded per target.
+const MAX_PER_TARGET = 8
 const BACKOFF_MS = [500, 1_000, 2_000, 4_000] as const
 const CONCURRENCY_POLL_MS = [250, 500, 1_000] as const
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 const LONG_WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
-type Target = { count: number; normalAt: number; hintAt: number; hintDelay: number; patience: number; probePending: boolean }
+type Target = { count: number; nonQuotaCount: number; normalAt: number; hintAt: number; hintDelay: number; patience: number; probePending: boolean }
 
 export type UpstreamFailureClass = "quota" | "credential" | "retryable" | "non-retryable"
 
@@ -23,7 +26,10 @@ export function classifyUpstreamFailure(status: number, body: Uint8Array | strin
   if (status === 402) return "quota"
   if (status < 400 || status > 599) return "non-retryable"
 
-  const fallback = status === 400 || status === 422 ? "non-retryable" : "retryable"
+  // Only transient statuses retry by default; other 4xx (404 route/model,
+  // 401/403 handled as credential above via body kind) are terminal.
+  const fallback = status === 408 || status === 409 || status === 425 || status === 429 || status >= 500
+    ? "retryable" : "non-retryable"
   return providerFailureKind(body) || fallback
 }
 
@@ -50,6 +56,14 @@ export class GatewayRetry {
   round = 0
   private readonly blocked = new Set<string>()
   private readonly invalidModels = new Set<string>()
+  private readonly blockedCredentials = new Set<string>()
+
+  private credentialKey(key: string) {
+    try {
+      const parts: unknown = JSON.parse(key)
+      return Array.isArray(parts) && parts.length >= 4 ? JSON.stringify([parts[0], parts[1], parts[3]]) : undefined
+    } catch { return undefined }
+  }
 
   private modelKey(key: string) {
     try {
@@ -86,6 +100,9 @@ export class GatewayRetry {
   canDispatch(key: string) {
     if (this.pinned && this.pinned !== key) return false
     if (this.dispatches >= MAX_DISPATCHES || this.blocked.has(key) || this.admissionBlockedTargets.has(key)) return false
+    const credential = this.credentialKey(key)
+    if (credential && this.blockedCredentials.has(credential)) return false
+    if ((this.targets.get(key)?.nonQuotaCount || 0) >= MAX_PER_TARGET) return false
     // Only decode credential keys after a model-wide rejection in this request.
     if (this.invalidModels.size && this.invalidModels.has(this.modelKey(key))) return false
     const target = this.targets.get(key)
@@ -136,7 +153,7 @@ export class GatewayRetry {
 
   dispatched(key: string) {
     const target = this.targets.get(key)
-    this.targets.set(key, { count: (target?.count || 0) + 1, normalAt: 0, hintAt: 0, hintDelay: 0, patience: target?.patience ?? (this.inputTokens >= 80_000 ? 60_000 : 15_000), probePending: false })
+    this.targets.set(key, { count: (target?.count || 0) + 1, nonQuotaCount: target?.nonQuotaCount || 0, normalAt: 0, hintAt: 0, hintDelay: 0, patience: target?.patience ?? (this.inputTokens >= 80_000 ? 60_000 : 15_000), probePending: false })
     this.cursor = key
     this.wakeTarget = undefined
     this.dispatches++
@@ -162,12 +179,34 @@ export class GatewayRetry {
     if (reason !== "rpm_limit") this.concurrencyBlocked = true
   }
 
-  failed(key: string, status: number, headers: Headers, failureClass?: UpstreamFailureClass) {
+  failed(key: string, status: number, headers: Headers, failureClass?: UpstreamFailureClass, body?: Uint8Array | string) {
     const target = this.targets.get(key)
     if (!target) return false
-    if ((status === 400 || status === 422) && failureClass === "credential") {
+    // Credential failures fail fast (Neon): static-key 401 quarantines the
+    // credential for this request across models, never same-key retry.
+    // OAuth refresh happens before dispatch (expired-session check), so an
+    // in-request 401 means refresh already failed or key is dead: fail over.
+    if (status === 401 || ((status === 400 || status === 422) && failureClass === "credential")) {
       this.block(key)
+      const credential = this.credentialKey(key)
+      if (credential) this.blockedCredentials.add(credential)
       return false
+    }
+    if (status === 403 && failureClass === "credential") {
+      // Ban credential-wide only when body says revoked/disabled/suspended;
+      // model-scoped 403 blocks just this (credential, model) target.
+      const text = (typeof body === "string" ? body : body ? new TextDecoder().decode(body) : "").toLowerCase()
+      this.block(key)
+      if (/revoked|disabled|suspended|deactivated|account.*(closed|terminated)/.test(text)) {
+        const credential = this.credentialKey(key)
+        if (credential) this.blockedCredentials.add(credential)
+      }
+      return false
+    }
+    // Quota failures keep designed probe patience; other failures cap per target.
+    if (failureClass !== "quota" && status !== 429) {
+      target.nonQuotaCount += 1
+      if (target.nonQuotaCount >= MAX_PER_TARGET) { this.block(key); return false }
     }
     if ((status === 400 || status === 422) && failureClass === "non-retryable") {
       const model = this.modelKey(key)

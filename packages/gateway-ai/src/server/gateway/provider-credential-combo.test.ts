@@ -304,10 +304,10 @@ test("marks an exhausted combo as failed and bounds same-target dispatches", asy
   globalThis.fetch = (async () => { calls++; return Response.json({ error: { message: "unavailable" } }, { status: 503 }) }) as unknown as typeof fetch
   const response = await comboRequest("retry-exhausted")
   expect(response.status).toBe(503)
-  expect(calls).toBe(24)
+  expect(calls).toBe(8) // per-target cap: never 24 dispatches to same credential
   expect(await response.json()).toMatchObject({ error: { message: "unavailable" } })
   const events = await runInWorkspace(workspace, () => listUsageEvents())
-  expect(events.filter(event => event.requestedModel === "retry-exhausted").map(event => event.requestFinal)).toEqual([...Array(23).fill(false), true])
+  expect(events.filter(event => event.requestedModel === "retry-exhausted").map(event => event.requestFinal)).toEqual([...Array(7).fill(false), true])
 }, 15_000)
 
 test("retries a pinned Responses continuation only on its original credential", async () => {

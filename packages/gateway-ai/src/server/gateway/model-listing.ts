@@ -14,9 +14,13 @@ export function gatewayModelListing(providers: Provider[], models: Model[], alia
   const images = imageCatalog(providers, models, accounts)
   const liveModels: Model[] = []
   const data: Array<{ id: string; object: "model"; created: number; owned_by: string; protocol: string }> = []
-  function append(id: string, createdAt: string, provider?: Provider) {
+  function protocolOf(model: Model | undefined, provider?: Provider) {
+    // Match inference (model-resolution): override wins except codex provider.
+    return (provider?.prefix === "codex" ? provider.protocol : model?.protocolOverride ?? provider?.protocol) || "openai-chat"
+  }
+  function append(id: string, createdAt: string, provider?: Provider, protocol?: string) {
     if (liveIds.has(id) || images.some(image => image.id === id)) return
-    data.push({ id, object: "model", created: Math.floor(Date.parse(createdAt) / 1000), owned_by: provider?.prefix || "rawroute", protocol: provider?.protocol || "openai-chat" })
+    data.push({ id, object: "model", created: Math.floor(Date.parse(createdAt) / 1000), owned_by: provider?.prefix || "rawroute", protocol: protocol || provider?.protocol || "openai-chat" })
   }
 
   // Only index referenced names. Both document and gateway IDs resolve last-wins,
@@ -36,7 +40,7 @@ export function gatewayModelListing(providers: Provider[], models: Model[], alia
     }
     if (codex && liveIds.has(id)) liveModels.push(model)
     const provider = providersById.get(model.providerId)
-    if (available(model, provider)) append(id, model.createdAt, provider)
+    if (available(model, provider)) append(id, model.createdAt, provider, protocolOf(model, provider))
   }
   const activeShares = new Map(shares.map(share => [share.id, share.status === "active"]))
   const availableAliases = new Set<string>()
@@ -44,12 +48,18 @@ export function gatewayModelListing(providers: Provider[], models: Model[], alia
     const target = targets.get(alias.targetModelId)
     if (alias.sharedModelId ? activeShares.get(alias.sharedModelId) : available(target)) {
       availableAliases.add(alias.alias)
-      append(alias.alias, alias.createdAt, target && providersById.get(target.providerId))
+      append(alias.alias, alias.createdAt, target && providersById.get(target.providerId), protocolOf(target, target && providersById.get(target.providerId)))
     }
   }
   for (const combo of combos) {
-    if (combo.members.some(member => member.sharedModelId ? activeShares.get(member.sharedModelId) :
-      availableAliases.has(member.modelId) || available(targets.get(member.modelId)))) append(combo.combo, combo.createdAt)
+    const firstAvailable = combo.members.find(member => member.sharedModelId ? activeShares.get(member.sharedModelId) :
+      availableAliases.has(member.modelId) || available(targets.get(member.modelId)))
+    if (!firstAvailable) continue
+    // First enabled/available member decides; shared members have no local protocol.
+    const memberModel = firstAvailable.sharedModelId ? undefined : targets.get(firstAvailable.modelId)
+      || models.find(model => (model.gatewayModelId || model.id) === firstAvailable.modelId && available(model))
+    append(combo.combo, combo.createdAt, undefined,
+      memberModel ? protocolOf(memberModel, providersById.get(memberModel.providerId)) : "openai-chat")
   }
   if (codex && codex.enabled && codex.enabledApiKeyCount > 0 && accounts.length) {
     const created = Math.floor(Date.parse(codex.createdAt) / 1000)

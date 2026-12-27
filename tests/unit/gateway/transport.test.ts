@@ -5,7 +5,7 @@ import { closeLocalDatabase } from "@rawroute/platform/server/database"
 import { runInWorkspace } from "@rawroute/platform/server/workspace-context"
 import type { Protocol } from "../../../packages/gateway-ai/src/contracts/domain"
 import { _resetMemoryBackend, listProviderApiKeys, upsertProvider, upsertProviderApiKey } from "../../../packages/gateway-ai/src/server/store"
-import { prepareProviderRequest, proxyToProvider as executeProviderRequest } from "../../../packages/gateway-ai/src/server/gateway/transport"
+import { prepareProviderRequest, proxyToProvider as executeProviderRequest, responseHeaders, retryableHeader, upstreamHeaders } from "../../../packages/gateway-ai/src/server/gateway/transport"
 import type { ResolvedGatewayModel } from "../../../packages/gateway-ai/src/server/gateway/model-resolution"
 
 const protocols: Protocol[] = ["openai-chat", "openai-responses", "anthropic-messages"]
@@ -586,4 +586,55 @@ test("upstream failures are marked retryable by status and cannot spoof the mark
   const result = await proxyToProvider(requestFor("openai-responses", body), target, prepareProviderRequest(new TextEncoder().encode(JSON.stringify(body)), target, "openai-responses"), "openai-responses")
   expect(result.response.status).toBe(503)
   expect(result.response.headers.get("x-rawroute-retryable")).toBe("1")
+})
+
+test("header isolation: client cookie/identity never reaches provider, provider set-cookie never reaches client", () => {
+  const request = new Request("http://gateway.test/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      cookie: "session=client-secret",
+      connection: "x-hop-secret",
+      "x-hop-secret": "hop",
+      "proxy-authorization": "Basic client",
+      forwarded: "for=1.2.3.4",
+      "x-forwarded-for": "1.2.3.4",
+      "x-real-ip": "1.2.3.4",
+      origin: "https://client.example",
+      referer: "https://client.example/page",
+      authorization: "Bearer gateway-key",
+      "x-custom": "kept",
+    },
+    body: "{}",
+  })
+  const upstream = upstreamHeaders(request, {}, undefined, "none", "openai-chat")
+  for (const name of ["cookie", "x-hop-secret", "proxy-authorization", "forwarded", "x-forwarded-for", "x-real-ip", "origin", "referer", "authorization", "connection"])
+    expect(upstream.has(name)).toBe(false)
+  expect(upstream.get("x-custom")).toBe("kept")
+  // Provider-configured Cookie is legit and merged after client sanitization.
+  const withProviderCookie = upstreamHeaders(request, { cookie: "provider-session=1" }, undefined, "none", "openai-chat")
+  expect(withProviderCookie.get("cookie")).toBe("provider-session=1")
+
+  const response = responseHeaders(new Headers({
+    "set-cookie": "provider=secret",
+    "www-authenticate": "Bearer realm=provider",
+    "access-control-allow-origin": "*",
+    connection: "x-hop-response",
+    "x-hop-response": "hop",
+    "x-upstream": "kept",
+    "retry-after": "7",
+  }))
+  for (const name of ["set-cookie", "www-authenticate", "access-control-allow-origin", "x-hop-response", "connection"])
+    expect(response.has(name)).toBe(false)
+  expect(response.get("x-upstream")).toBe("kept")
+  expect(response.get("retry-after")).toBe("7")
+})
+
+test("retryable marker derives from typed failure class, not status alone", () => {
+  expect(retryableHeader(408, false, "retryable")).toBe("1") // opaque 408
+  expect(retryableHeader(408)).toBe("1")
+  expect(retryableHeader(500, false, "non-retryable")).toBe("0")
+  expect(retryableHeader(503, false, "credential")).toBe("0")
+  expect(retryableHeader(429, false, "quota")).toBe("1")
+  expect(retryableHeader(503, true, "retryable")).toBe("0") // terminal wins
+  expect(retryableHeader(404)).toBe("0")
 })

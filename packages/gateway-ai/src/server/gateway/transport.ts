@@ -17,7 +17,7 @@ import { codexCacheSession, sessionPromptCacheScope } from "./prompt-cache"
 import { collectStreamUsage } from "./stream-usage"
 import { currentWorkspaceId } from "@rawroute/platform/server/workspace-context"
 import { providerCredentialScheduler, type ProviderCredentialAdmission, type ProviderCredentialScheduler } from "./provider-credential-scheduler"
-import { classifyUpstreamFailure, GatewayRetry } from "./retry"
+import { classifyUpstreamFailure, GatewayRetry, type UpstreamFailureClass } from "./retry"
 import { gatewayDrainSignal } from "./admission"
 import { upstreamFailure } from "../upstream-failure"
 import { recordLog } from "../logging"
@@ -27,6 +27,24 @@ const hopByHopHeaders = new Set([
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
   "transfer-encoding", "upgrade", "host", "content-length", "expect", "content-encoding",
 ])
+// Header isolation (P1): client session/identity headers must never reach
+// providers; provider cookie/auth-challenge/CORS headers must never reach
+// clients. Provider-configured headers are merged after client sanitization,
+// so a legit provider Cookie still works.
+const clientBlockedHeaders = new Set([
+  "cookie", "forwarded", "x-real-ip", "origin", "referer",
+])
+const responseBlockedHeaders = new Set([
+  "set-cookie", "www-authenticate",
+])
+function connectionNamedHeaders(source: Headers) {
+  const named = new Set<string>()
+  for (const token of (source.get("connection") || "").split(",")) {
+    const name = token.trim().toLowerCase()
+    if (name) named.add(name)
+  }
+  return named
+}
 const DEFAULT_ANTHROPIC_API_VERSION = "2023-06-01"
 
 const CODEX_REPLAY_CACHE_LIMIT = 256
@@ -228,8 +246,12 @@ function rememberCodexItem(capture: CodexReplayCapture, itemId: string) {
 
 export function responseHeaders(source: Headers) {
   const headers = new Headers()
+  const connectionNamed = connectionNamedHeaders(source)
   for (const [name, value] of source.entries()) {
-    if (!hopByHopHeaders.has(name.toLowerCase())) headers.set(name, value)
+    const lower = name.toLowerCase()
+    if (hopByHopHeaders.has(lower) || responseBlockedHeaders.has(lower)) continue
+    if (connectionNamed.has(lower) || lower.startsWith("access-control-")) continue
+    headers.set(name, value)
   }
   return headers
 }
@@ -250,8 +272,12 @@ function providerResponseHeaders(source: Headers) {
 // to guess from the status code alone. Terminal failures (continuation
 // gone, ambiguous outcome, conversion) are retryable=0; transient capacity
 // failures are retryable=1; Retry-After is only sent when actually known.
-function retryableHeader(status: number, terminal = false) {
-  return !terminal && (status === 429 || status >= 500) ? "1" : "0"
+export function retryableHeader(status: number, terminal = false, failureClass?: UpstreamFailureClass) {
+  if (terminal) return "0"
+  // Typed outcome wins over status: 408 opaque is retryable, a 5xx whose
+  // body classifies non-retryable/credential is not blindly retryable.
+  if (failureClass) return failureClass === "retryable" || failureClass === "quota" ? "1" : "0"
+  return status === 408 || status === 409 || status === 425 || status === 429 || status >= 500 ? "1" : "0"
 }
 
 function localProviderError(status: number, code: string, message: string, options: { retryAfterSeconds?: number; terminal?: boolean } = {}) {
@@ -318,11 +344,14 @@ function endpointUrl(baseUrl: string, protocol: Protocol, search: string) {
   return url.toString()
 }
 
-function upstreamHeaders(request: Request, providerHeaders: Record<string, string>, credential: ProviderApiKey | undefined, authType: "bearer" | "x-api-key" | "none", protocol: Protocol) {
+export function upstreamHeaders(request: Request, providerHeaders: Record<string, string>, credential: ProviderApiKey | undefined, authType: "bearer" | "x-api-key" | "none", protocol: Protocol) {
   const headers = new Headers()
+  const connectionNamed = connectionNamedHeaders(request.headers)
   for (const [name, value] of request.headers.entries()) {
     const lower = name.toLowerCase()
-    if (hopByHopHeaders.has(lower) || lower === "authorization" || lower === "x-api-key" || lower.startsWith("x-rawroute-combo-")) continue
+    if (hopByHopHeaders.has(lower) || clientBlockedHeaders.has(lower) || connectionNamed.has(lower)) continue
+    if (lower.startsWith("x-forwarded-")) continue
+    if (lower === "authorization" || lower === "x-api-key" || lower.startsWith("x-rawroute-combo-")) continue
     if (lower === "x-rawroute-retry-deadline" || lower === "x-rawroute-no-dispatch" || lower === "x-rawroute-retryable") continue
     headers.set(name, value)
   }
@@ -535,7 +564,7 @@ function responseFromProviderFailure(failure: ProviderFailure, clientProtocol: P
   const responseHeadersForFailure = responseHeaders(failure.headers)
   if (classifyUpstreamFailure(failure.status, failure.body) === "quota") responseHeadersForFailure.set("x-rawroute-quota-failure", "1")
   if (terminal) responseHeadersForFailure.set("x-rawroute-combo-terminal", "1")
-  responseHeadersForFailure.set("x-rawroute-retryable", retryableHeader(failure.status, terminal))
+  responseHeadersForFailure.set("x-rawroute-retryable", retryableHeader(failure.status, terminal, classifyUpstreamFailure(failure.status, failure.body)))
   if (clientProtocol === upstreamProtocol) {
     return { usage, response: new Response(bodyView(failure.body), { status: failure.status, statusText: failure.statusText, headers: responseHeadersForFailure }) }
   }
@@ -693,7 +722,7 @@ async function proxyToCodexProvider(request: Request, resolved: ResolvedGatewayM
       if (retry && target) {
         const details = await upstreamFailure(new Response(bodyView(body), { headers: failure.headers }))
         if (details.retrySeconds && !failure.headers.has("retry-after")) failure.headers.set("retry-after", String(details.retrySeconds))
-        if (retry.failed(target, response.status, failure.headers, classifyUpstreamFailure(response.status, body))) recordLog("gateway.retry.scheduled", { reason: "upstream_failure" })
+        if (retry.failed(target, response.status, failure.headers, classifyUpstreamFailure(response.status, body), body)) recordLog("gateway.retry.scheduled", { reason: "upstream_failure" })
         retry.rememberFailure(responseFromProviderFailure(failure, clientProtocol, upstream.protocol).response)
         if (retry.preferredProbe(memberKeys) === target) return { ...responseFromProviderFailure(failure, clientProtocol, upstream.protocol), probe: { key: target, memberKeys } }
       }
@@ -952,7 +981,7 @@ async function proxyToOrdinaryProvider(request: Request, resolved: ResolvedGatew
       if (retry && key) {
         const details = await upstreamFailure(new Response(bodyView(responseBody), { headers: failure.headers }))
         if (details.retrySeconds && !failure.headers.has("retry-after")) failure.headers.set("retry-after", String(details.retrySeconds))
-        if (retry.failed(key, response.status, failure.headers, classifyUpstreamFailure(response.status, responseBody))) recordLog("gateway.retry.scheduled", { reason: "upstream_failure" })
+        if (retry.failed(key, response.status, failure.headers, classifyUpstreamFailure(response.status, responseBody), responseBody)) recordLog("gateway.retry.scheduled", { reason: "upstream_failure" })
         retry.rememberFailure(responseFromProviderFailure(failure, clientProtocol, upstream.protocol).response)
         if (retry.preferredProbe(memberKeys) === key) return {
           ...responseFromProviderFailure(failure, clientProtocol, upstream.protocol),

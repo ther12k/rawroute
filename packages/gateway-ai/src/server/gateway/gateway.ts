@@ -28,7 +28,7 @@ import type { ResolvedGatewayModel } from "./model-resolution"
 import { collectStreamUsage } from "./stream-usage"
 import { sessionPromptCacheScope } from "./prompt-cache"
 import { responseRouteScope, responseState, responseStateMissing, type ContinuationState } from "./response-state"
-import { gatewayMemberTargetKeys, prepareProviderRequest, ProtocolConversionError, proxyToProvider, responseHeaders } from "./transport"
+import { gatewayMemberTargetKeys, prepareProviderRequest, ProtocolConversionError, proxyToProvider, responseHeaders, retryableHeader } from "./transport"
 import { requestServiceTier, serviceTierProfile } from "../../contracts/service-tier"
 import { classifyUpstreamFailure, GatewayRetry, type GatewayRetryOptions } from "./retry"
 
@@ -189,7 +189,39 @@ export async function normalizeRoutingFailure(response: Response) {
   return Response.json({ error: { code: "upstream_unavailable", message: "Upstream routing is temporarily unavailable." } }, { status: 503, headers })
 }
 
+/** Common public failure boundary (Dot P2-1): every gateway failure carries
+ * x-rawroute-retryable + error.retryable, incl. continuation 404, model
+ * resolution, drain and terminal upstream exceptions. Typed classifier on
+ * the error body wins over status; combo-terminal means retryable=0. */
+export async function ensureRetryableContract(response: Response): Promise<Response> {
+  if (response.ok || response.headers.has("x-rawroute-retryable")) return response
+  const terminal = response.headers.get("x-rawroute-combo-terminal") === "1"
+  const contentType = response.headers.get("content-type") || ""
+  if (!contentType.includes("json")) {
+    const headers = new Headers(response.headers)
+    headers.set("x-rawroute-retryable", retryableHeader(response.status, terminal))
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+  }
+  const body = new Uint8Array(await response.arrayBuffer())
+  const retryable = retryableHeader(response.status, terminal, classifyUpstreamFailure(response.status, body))
+  const headers = new Headers(response.headers)
+  headers.set("x-rawroute-retryable", retryable)
+  headers.delete("content-length")
+  try {
+    const payload = JSON.parse(new TextDecoder().decode(body)) as { error?: Record<string, unknown> }
+    if (payload && typeof payload === "object" && payload.error && typeof payload.error === "object" && !("retryable" in payload.error)) {
+      payload.error.retryable = retryable === "1"
+      return Response.json(payload, { status: response.status, statusText: response.statusText, headers })
+    }
+  } catch { /* non-JSON body: header only */ }
+  return new Response(body, { status: response.status, statusText: response.statusText, headers })
+}
+
 export async function proxyGatewayRequestInWorkspace(request: Request, path: string, apiKey: { id: string; name?: string }) {
+  return ensureRetryableContract(await proxyGatewayRequestInner(request, path, apiKey))
+}
+
+async function proxyGatewayRequestInner(request: Request, path: string, apiKey: { id: string; name?: string }) {
   const isInference = request.method === "POST" && supportedInferencePath(path)
   if (!isInference) {
     if (request.method === "GET" && supportedCatalogPath(path)) {
@@ -201,7 +233,7 @@ export async function proxyGatewayRequestInWorkspace(request: Request, path: str
   }
   let release: () => void
   try { release = admitGatewayExecution() }
-  catch { return Response.json({ error: { message: "Gateway is draining requests for maintenance." } }, { status: 503 }) }
+  catch { return Response.json({ error: { message: "Gateway is draining requests for maintenance.", code: "gateway_draining", retryable: true } }, { status: 503, headers: { "x-rawroute-retryable": "1" } }) }
   try { return await routeGatewayInference(request, path, apiKey) }
   finally { release() }
 }
@@ -419,7 +451,7 @@ async function proxyGatewaySingleRequest(request: Request, path: string, apiKey:
   }
   let releaseExecution: (() => void) | undefined
   try { releaseExecution = admitGatewayExecution() }
-  catch { return Response.json({ error: { message: "Gateway is draining requests for maintenance." } }, { status: 503, headers: { "x-rawroute-combo-terminal": "1" } }) }
+  catch { return Response.json({ error: { message: "Gateway is draining requests for maintenance.", code: "gateway_draining", retryable: true } }, { status: 503, headers: { "x-rawroute-combo-terminal": "1", "x-rawroute-retryable": "1" } }) }
   let deferredRelease = false
   try {
     const payload = parsed

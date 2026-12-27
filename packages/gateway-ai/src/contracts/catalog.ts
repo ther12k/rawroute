@@ -59,7 +59,7 @@ export function routingModelCatalog(providers: Provider[], models: Model[], alia
     const entry: typeof entries[number] = {
       id, name: model.name || id, provider: provider?.name || "Unknown provider", kind: "model", available,
       ...(!available ? { unavailableReason: !model.enabled ? "Model disabled" : stale ? "Model no longer available in the upstream catalog" : "Provider unavailable" } : {}), members: [],
-      created: Math.floor(Date.parse(model.createdAt) / 1000), owned_by: provider?.prefix || "rawroute", protocol: provider?.protocol || "openai-chat",
+      created: Math.floor(Date.parse(model.createdAt) / 1000), owned_by: provider?.prefix || "rawroute", protocol: (provider?.prefix === "codex" ? provider.protocol : model.protocolOverride ?? provider?.protocol) || "openai-chat",
     }
     entries.push(entry)
     if (targets.size) {
@@ -82,6 +82,9 @@ export function routingModelCatalog(providers: Provider[], models: Model[], alia
     const available = combo.members.some((member) => member.sharedModelId
       ? shares.get(member.sharedModelId)?.status === "active"
       : targets.get(member.modelId)?.available || availableAliases.has(member.modelId))
+    const firstAvailable = combo.members.find((member) => !member.sharedModelId && (targets.get(member.modelId)?.available || availableAliases.has(member.modelId)))
+    const comboProtocol = (firstAvailable && (targets.get(firstAvailable.modelId)?.protocol
+      || entries.find(entry => entry.id === firstAvailable.modelId)?.protocol)) || "openai-chat"
     entries.push({
       id: combo.combo, name: combo.name || combo.combo, provider: "Combo", kind: "combo", available,
       ...(!available ? { unavailableReason: "No available members" } : {}),
@@ -89,7 +92,7 @@ export function routingModelCatalog(providers: Provider[], models: Model[], alia
         const share = member.sharedModelId ? shares.get(member.sharedModelId) : undefined
         return member.sharedModelId ? `${member.modelId} (budget: ${share?.ownerWorkspaceName || "owner workspace"})` : member.modelId
       }),
-      created: Math.floor(Date.parse(combo.createdAt) / 1000), owned_by: "rawroute", protocol: "openai-chat",
+      created: Math.floor(Date.parse(combo.createdAt) / 1000), owned_by: "rawroute", protocol: comboProtocol,
     })
   }
   return entries
