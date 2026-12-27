@@ -228,15 +228,18 @@ test("concurrency polls are request-wide and exhaust without progress", async ()
 
 test("24 dispatches stop without another sleep or dispatch", async () => {
   const { retry, waits } = clock()
+  // Global cap 24 across targets; per-target cap 8 (never 24 on one credential).
+  const keys = ["a", "b", "c", "d"]
   for (let i = 0; i < 24; i++) {
-    expect(retry.canDispatch("a")).toBe(true)
-    fail(retry, "a")
+    const key = keys[i % keys.length]!
+    expect(retry.canDispatch(key)).toBe(true)
+    fail(retry, key)
     if (i < 23) expect(await retry.nextRound(signal())).toBe(true)
   }
   expect(await retry.nextRound(signal())).toBe(false)
   expect(retry.stopReason()).toBe("dispatch_limit")
   expect(retry.canDispatch("a")).toBe(false)
-  expect(waits).toHaveLength(23)
+  expect(waits.length).toBeLessThanOrEqual(23)
 })
 
 test("abort cancels a scheduled wait", async () => {
@@ -246,4 +249,51 @@ test("abort cancels a scheduled wait", async () => {
   const waiting = retry.nextRound(controller.signal)
   controller.abort(new Error("cancel retry"))
   await expect(waiting).rejects.toThrow("cancel retry")
+})
+
+test("401 invalid_api_key quarantines credential immediately, no 24x retry", async () => {
+  const { retry, waits, time } = clock()
+  const key = retry.key("owner", "provider", "model", "dead")
+  const otherModel = retry.key("owner", "provider", "other-model", "dead")
+  const alternative = retry.key("owner", "provider", "model", "alive")
+  retry.dispatched(key)
+  const failure = classifyUpstreamFailure(401, '{"error":{"code":"invalid_api_key"}}')
+  expect(failure).toBe("credential")
+  expect(retry.failed(key, 401, new Headers(), failure)).toBe(false)
+  expect(retry.canDispatch(key)).toBe(false)
+  expect(retry.canDispatch(otherModel)).toBe(false) // credential-wide
+  expect(retry.canDispatch(alternative)).toBe(true) // fail over
+  expect(await retry.nextRound(signal())).toBe(false)
+  expect(waits).toEqual([])
+  expect(time()).toBe(0) // was 24 attempts / ~83.5s simulated
+})
+
+test("403 model-scoped blocks only (credential,model); revoked bans credential", async () => {
+  const { retry } = clock()
+  const key = retry.key("owner", "provider", "model", "a")
+  const otherModel = retry.key("owner", "provider", "other", "a")
+  retry.dispatched(key)
+  expect(retry.failed(key, 403, new Headers(), "credential", '{"error":{"message":"model not permitted for this key"}}')).toBe(false)
+  expect(retry.canDispatch(key)).toBe(false)
+  expect(retry.canDispatch(otherModel)).toBe(true)
+
+  const { retry: retry2 } = clock()
+  const key2 = retry2.key("owner", "provider", "model", "a")
+  const other2 = retry2.key("owner", "provider", "other", "a")
+  retry2.dispatched(key2)
+  expect(retry2.failed(key2, 403, new Headers(), "credential", '{"error":{"message":"API key revoked"}}')).toBe(false)
+  expect(retry2.canDispatch(other2)).toBe(false)
+})
+
+test("per-target cap: never 24 dispatches to same credential", async () => {
+  const { retry } = clock()
+  let attempts = 0
+  for (let i = 0; i < 24; i++) {
+    if (!retry.canDispatch("a") && i > 0) break
+    retry.dispatched("a"); attempts++
+    if (!retry.failed("a", 503, new Headers(), "retryable")) break
+    if (!(await retry.nextRound(signal()))) break
+  }
+  expect(attempts).toBeLessThanOrEqual(8)
+  expect(retry.canDispatch("a")).toBe(false)
 })

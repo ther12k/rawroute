@@ -718,7 +718,7 @@ async function proxyToCodexProvider(request: Request, resolved: ResolvedGatewayM
       if (retry && target) {
         const details = await upstreamFailure(new Response(bodyView(body), { headers: failure.headers }))
         if (details.retrySeconds && !failure.headers.has("retry-after")) failure.headers.set("retry-after", String(details.retrySeconds))
-        if (retry.failed(target, response.status, failure.headers, classifyUpstreamFailure(response.status, body))) recordLog("gateway.retry.scheduled", { reason: "upstream_failure" })
+        if (retry.failed(target, response.status, failure.headers, classifyUpstreamFailure(response.status, body), body)) recordLog("gateway.retry.scheduled", { reason: "upstream_failure" })
         retry.rememberFailure(responseFromProviderFailure(failure, clientProtocol, upstream.protocol).response)
         if (retry.preferredProbe(memberKeys) === target) return { ...responseFromProviderFailure(failure, clientProtocol, upstream.protocol), probe: { key: target, memberKeys } }
       }
@@ -977,7 +977,7 @@ async function proxyToOrdinaryProvider(request: Request, resolved: ResolvedGatew
       if (retry && key) {
         const details = await upstreamFailure(new Response(bodyView(responseBody), { headers: failure.headers }))
         if (details.retrySeconds && !failure.headers.has("retry-after")) failure.headers.set("retry-after", String(details.retrySeconds))
-        if (retry.failed(key, response.status, failure.headers, classifyUpstreamFailure(response.status, responseBody))) recordLog("gateway.retry.scheduled", { reason: "upstream_failure" })
+        if (retry.failed(key, response.status, failure.headers, classifyUpstreamFailure(response.status, responseBody), responseBody)) recordLog("gateway.retry.scheduled", { reason: "upstream_failure" })
         retry.rememberFailure(responseFromProviderFailure(failure, clientProtocol, upstream.protocol).response)
         if (retry.preferredProbe(memberKeys) === key) return {
           ...responseFromProviderFailure(failure, clientProtocol, upstream.protocol),
