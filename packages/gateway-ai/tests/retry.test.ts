@@ -380,3 +380,40 @@ test("403 typed authentication_error access model denied + API key revoked quara
   expect(retry.canDispatch(keyA)).toBe(false)
   expect(retry.canDispatch(keyB)).toBe(false)
 })
+
+test("400 max_tokens invalid is request scope, not credential quarantine", async () => {
+  for (const message of ["max_tokens is invalid", "Invalid value: max_tokens must be positive", "max tokens exceeded the limit"]) {
+    const retry = new GatewayRetry({ random: () => 0 })
+    const keyA = retry.key("o", "p", "model-a", "cred-1")
+    const keyB = retry.key("o", "p", "model-b", "cred-1")
+    const body = JSON.stringify({ error: { type: "invalid_request_error", message } })
+    expect(classifyUpstreamFailure(400, body)).toBe("non-retryable")
+    retry.dispatched(keyA)
+    expect(retry.failed(keyA, 400, new Headers(), classifyUpstreamFailure(400, body), body)).toBe(false)
+    expect(retry.canDispatch(keyB)).toBe(true) // credential not quarantined
+  }
+})
+
+test("422 access to model denied is model-scoped, not cross-model ban", async () => {
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  const body = JSON.stringify({ error: { message: "Access to model A denied" } })
+  expect(classifyUpstreamFailure(422, body)).toBe("credential")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 422, new Headers(), classifyUpstreamFailure(422, body), body)).toBe(false)
+  expect(retry.canDispatch(keyA)).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(true)
+})
+
+test("403 typed colon clause access denied: API key revoked quarantines", async () => {
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  const body = JSON.stringify({ error: { type: "authentication_error", message: "Access to model A denied: API key revoked" } })
+  expect(classifyUpstreamFailure(403, body)).toBe("credential")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 403, new Headers(), classifyUpstreamFailure(403, body), body)).toBe(false)
+  expect(retry.canDispatch(keyA)).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(false)
+})
