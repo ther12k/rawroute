@@ -51,6 +51,19 @@ test("backpressure: enqueue waits at capacity instead of growing unbounded", asy
   expect(await Promise.all([first, second, third])).toEqual([1, 2, 3])
 })
 
+test("full batch of 64 admitted whole at maxQueue 64 (no reserved double-count)", async () => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const batches: number[][] = []
+  const queue = new MicroBatchQueue<number, number>(async (items) => { batches.push(items); await gate; return items },
+    { maxBatch: 64, maxQueue: 64, flushDelayMs: 60_000 })
+  const all = Array.from({ length: 64 }, (_, i) => queue.enqueue(i))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(batches.map(batch => batch.length)).toEqual([64])
+  release()
+  expect(await Promise.all(all)).toEqual(Array.from({ length: 64 }, (_, i) => i))
+})
+
 test("backpressure: many waiters never exceed capacity", async () => {
   let release!: () => void
   const gate = new Promise<void>((resolve) => { release = resolve })

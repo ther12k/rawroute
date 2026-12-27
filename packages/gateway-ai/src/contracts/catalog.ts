@@ -39,12 +39,19 @@ export interface RoutingModelOption {
   members: string[]
 }
 
+/** Only an explicitly configured effort is known capability; a default of
+ * "high" does not prove the other six efforts (Astra P2). */
+export function knownReasoningEfforts(model: Model): string[] | undefined {
+  const effort = model.requestDefaults?.reasoning?.effort
+  return effort && ["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effort) ? [effort] : undefined
+}
+
 export function routingModelCatalog(providers: Provider[], models: Model[], aliases: ModelAlias[] = [], combos: ModelCombo[] = [], sharedModels: SharedModelView[] = []) {
   const providerIndex = new Map<string, Provider>()
   for (const provider of providers) providerIndex.set(provider.id, provider)
   const shares = new Map<string, SharedModelView>()
   for (const share of sharedModels) shares.set(share.id, share)
-  const entries: Array<RoutingModelOption & { created: number; owned_by: string; protocol: string; reasoning?: boolean }> = []
+  const entries: Array<RoutingModelOption & { created: number; owned_by: string; protocol: string; reasoning?: string[] }> = []
   // Index only referenced IDs. Both document and gateway IDs resolve to the last matching row.
   const targets = new Map<string, typeof entries[number] | undefined>()
   for (const alias of aliases) targets.set(alias.targetModelId, undefined)
@@ -60,7 +67,7 @@ export function routingModelCatalog(providers: Provider[], models: Model[], alia
       id, name: model.name || id, provider: provider?.name || "Unknown provider", kind: "model", available,
       ...(!available ? { unavailableReason: !model.enabled ? "Model disabled" : stale ? "Model no longer available in the upstream catalog" : "Provider unavailable" } : {}), members: [],
       created: Math.floor(Date.parse(model.createdAt) / 1000), owned_by: provider?.prefix || "rawroute", protocol: (provider?.prefix === "codex" ? provider.protocol : model.protocolOverride ?? provider?.protocol) || "openai-chat",
-      reasoning: Boolean(model.requestDefaults?.reasoning),
+      reasoning: knownReasoningEfforts(model),
     }
     entries.push(entry)
     if (targets.size) {
@@ -141,7 +148,7 @@ export function liveProvider(providers: Provider[], models: Model[], model: stri
 export function catalogModels(providers: Provider[], models: Model[], aliases: ModelAlias[] = [], combos: ModelCombo[] = [], sharedModels: SharedModelView[] = []) {
   const entries = routingModelCatalog(providers, models, aliases, combos, sharedModels)
     .filter((entry) => entry.available && !builtInCodexModels.some(id => entry.id === "codex/" + id))
-    .map(({ id, created, owned_by, protocol, reasoning }) => ({ id, object: "model" as const, created, owned_by, protocol, ...(reasoning ? { reasoning_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] } : {}), context_limit: null as number | null }))
+    .map(({ id, created, owned_by, protocol, reasoning }) => ({ id, object: "model" as const, created, owned_by, protocol, ...(reasoning?.length ? { reasoning_efforts: reasoning } : {}), context_limit: null as number | null }))
   for (const id of builtInCodexModels) {
     const live = liveProvider(providers, models, id)
     if (live) entries.push({ id: "codex/" + id, object: "model", created: Math.floor(Date.parse(live.provider.createdAt) / 1000), owned_by: "codex", protocol: audioModels.includes(id) ? "openai-audio" : "openai-realtime", context_limit: null })

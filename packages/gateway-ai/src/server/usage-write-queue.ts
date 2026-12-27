@@ -39,8 +39,12 @@ export class MicroBatchQueue<T, R> {
     }
     this.reserved++
     try {
-      return await this.enqueueReserved(item)
-    } finally { this.reserved--; this.releaseWaiters() }
+      const result = this.enqueueReserved(item)
+      // Item is in pending now; holding the reservation too would
+      // double-count it against capacity (Astra P3).
+      this.reserved--; this.releaseWaiters()
+      return await result
+    } catch (error) { this.reserved--; this.releaseWaiters(); throw error }
   }
 
   private enqueueReserved(item: T): Promise<R> {

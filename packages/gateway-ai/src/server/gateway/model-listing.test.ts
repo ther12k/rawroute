@@ -63,7 +63,7 @@ test("listing carries reasoning efforts and honest unknown context", () => {
   const row = gatewayModelListing([provider], [model], [], [], [], [])[0]!
   expect(row.reasoning_efforts).toBeUndefined()
   const proven = gatewayModelListing([provider], [{ ...model, requestDefaults: { reasoning: { mode: "override", effort: "high" } } }], [], [], [], [])[0]!
-  expect(proven.reasoning_efforts).toContain("high")
+  expect(proven.reasoning_efforts).toEqual(["high"]) // default high proves only high, not all seven
   expect(row.context_limit).toBeNull()
 })
 

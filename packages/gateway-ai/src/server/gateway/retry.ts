@@ -197,7 +197,10 @@ export class GatewayRetry {
       // model-scoped 403 blocks just this (credential, model) target.
       const text = (typeof body === "string" ? body : body ? new TextDecoder().decode(body) : "").toLowerCase()
       this.block(key)
-      if (/(api[ _-]?key|credential|account|token|key)[^."]{0,40}(revoked|disabled|suspended|deactivated|closed|terminated)|(revoked|deactivated)[^."]{0,40}(api[ _-]?key|credential|account|token|key)/.test(text)) {
+      // "API key valid but model disabled" is model-scoped, not a credential
+      // ban (Astra P2): a disabled/not-enabled model never bans the key.
+      const modelScoped = /model[^."]{0,40}(disabled|not enabled|not permitted|not available|no access)/.test(text)
+      if (!modelScoped && /(api[ _-]?key|credential|account|token|key)[^."]{0,40}(revoked|disabled|suspended|deactivated|closed|terminated)|(revoked|deactivated)[^."]{0,40}(api[ _-]?key|credential|account|token|key)/.test(text)) {
         const credential = this.credentialKey(key)
         if (credential) this.blockedCredentials.add(credential)
       }

@@ -30,3 +30,11 @@ test("literal [DONE]/finish_reason in content and EOF without terminal are incon
   expect((await readProbeOutcome(sse('data: [DONE]\n\n'))).outcome).toBe("verified")
   expect((await readProbeOutcome(sse('data: {"choices":[{"finish_reason":"stop"}]}\n\n'))).outcome).toBe("verified")
 })
+
+test("queued JSON and finish_reason error are never verified", async () => {
+  expect((await readProbeOutcome(Response.json({ id: "resp_1", status: "queued", output: [] }))).outcome).toBe("inconclusive")
+  expect((await readProbeOutcome(Response.json({ id: "resp_1", status: "in_progress" }))).outcome).toBe("inconclusive")
+  expect((await readProbeOutcome(sse('data: {"choices":[{"finish_reason":"error"}]}\n\n'))).outcome).toBe("failed")
+  expect((await readProbeOutcome(Response.json({ choices: [{ finish_reason: "error" }] }))).outcome).toBe("failed")
+  expect((await readProbeOutcome(Response.json({ id: "resp_1", status: "completed", output: [] }))).outcome).toBe("verified")
+})

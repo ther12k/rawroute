@@ -307,3 +307,14 @@ test("403 model disabled does not quarantine credential for other models", async
   expect(retry.failed(keyA, 403, new Headers(), "credential", '{"error":{"message":"model disabled for this account"}}')).toBe(false)
   expect(retry.canDispatch(keyB)).toBe(true)
 })
+
+test("403 API key valid but model disabled does not ban credential", async () => {
+  const { GatewayRetry } = await import("../src/server/gateway/retry")
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 403, new Headers(), "credential", '{"error":{"message":"API key valid but model disabled"}}')).toBe(false)
+  expect(retry.canDispatch(keyA)).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(true)
+})

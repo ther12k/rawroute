@@ -99,9 +99,14 @@ export async function readProbeOutcome(response: Response, options: { maxBytes?:
       const payload = JSON.parse(data) as Record<string, unknown>
       const type = typeof payload.type === "string" ? payload.type : ""
       if (type === "response.failed" || type === "error" || payload.error) return "failed"
-      if (type === "response.completed") return "verified"
+      const response = payload.response as { status?: unknown; error?: unknown } | undefined
+      if (response?.error || response?.status === "failed") return "failed"
+      if (type === "response.completed" && (response?.status === undefined || response.status === "completed")) return "verified"
       const choices = payload.choices as Array<{ finish_reason?: unknown }> | undefined
-      if (choices?.some(choice => typeof choice.finish_reason === "string" && choice.finish_reason)) return "verified"
+      // Only explicit success terminals verify; finish_reason "error" /
+      // "content_filter" etc. are terminal but not success (Astra P2).
+      if (choices?.some(choice => ["stop", "length", "tool_calls", "function_call"].includes(String(choice.finish_reason)))) return "verified"
+      if (choices?.some(choice => choice.finish_reason === "error")) return "failed"
     } catch { /* partial/non-JSON data frame: no verdict */ }
     return undefined
   }
@@ -136,7 +141,13 @@ export async function readProbeOutcome(response: Response, options: { maxBytes?:
     try {
       const payload = JSON.parse(text) as Record<string, unknown>
       if (payload.error) return { outcome: "failed", text }
-      if (payload.choices || payload.output || payload.id) return { outcome: "verified", text }
+      // Queued/in-progress JSON (id/status only) is not success; require an
+      // explicit completed status or success finish_reason (Astra P2).
+      const choices = payload.choices as Array<{ finish_reason?: unknown }> | undefined
+      if (choices?.some(choice => ["stop", "length", "tool_calls", "function_call"].includes(String(choice.finish_reason)))) return { outcome: "verified", text }
+      if (choices?.some(choice => choice.finish_reason === "error")) return { outcome: "failed", text }
+      if (payload.status === "completed" && (payload.output || payload.choices)) return { outcome: "verified", text }
+      if (payload.status === "failed") return { outcome: "failed", text }
     } catch { /* not JSON */ }
     // EOF with content but no terminal frame is inconclusive, never verified.
     return { outcome: "inconclusive", text }

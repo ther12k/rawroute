@@ -1,4 +1,4 @@
-import { audioModels, builtInCodexModels, modelUnavailable } from "../../contracts/catalog"
+import { audioModels, builtInCodexModels, knownReasoningEfforts, modelUnavailable } from "../../contracts/catalog"
 import type { Model, ModelAlias, ModelCombo, Provider, ProviderApiKey, SharedModelView } from "../../contracts/domain"
 import { realtimeCatalog } from "../codex/realtime-access"
 import { imageCatalog } from "./images"
@@ -18,13 +18,12 @@ export function gatewayModelListing(providers: Provider[], models: Model[], alia
     // Match inference (model-resolution): override wins except codex provider.
     return (provider?.prefix === "codex" ? provider.protocol : model?.protocolOverride ?? provider?.protocol) || "openai-chat"
   }
-  const reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
   function append(id: string, createdAt: string, provider?: Provider, protocol?: string, model?: Model) {
     if (liveIds.has(id) || images.some(image => image.id === id)) return
     // Only advertise reasoning when operator-configured defaults prove the
     // model accepts it; audio/realtime/image never get reasoning_efforts.
-    const proven = Boolean(model?.requestDefaults?.reasoning)
-    data.push({ id, object: "model", created: Math.floor(Date.parse(createdAt) / 1000), owned_by: provider?.prefix || "rawroute", protocol: protocol || provider?.protocol || "openai-chat", ...(proven ? { reasoning_efforts: reasoningEfforts } : {}), context_limit: null })
+    const proven = model ? knownReasoningEfforts(model) : undefined
+    data.push({ id, object: "model", created: Math.floor(Date.parse(createdAt) / 1000), owned_by: provider?.prefix || "rawroute", protocol: protocol || provider?.protocol || "openai-chat", ...(proven ? { reasoning_efforts: proven } : {}), context_limit: null })
   }
 
   // Only index referenced names. Both document and gateway IDs resolve last-wins,
