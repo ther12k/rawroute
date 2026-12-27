@@ -50,6 +50,8 @@ test("catalog includes an alias that points at an enabled model", () => {
       created: 1767225600,
       owned_by: "p",
       protocol: "openai-chat",
+      reasoning_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      context_limit: null,
     },
     {
       id: "my-cool-model",
@@ -57,6 +59,8 @@ test("catalog includes an alias that points at an enabled model", () => {
       created: 1767225600,
       owned_by: "p",
       protocol: "openai-chat",
+      reasoning_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      context_limit: null,
     },
   ])
 })

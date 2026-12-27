@@ -75,6 +75,47 @@ export interface ComboMemberTestResult {
   latencyMs: number
 }
 
+
+export const PROBE_MAX_BYTES = 65_536
+export const PROBE_TIMEOUT_MS = 5_000
+/** Bounded probe body read: never verified on an unread 200 SSE. Reads until
+ * terminal/error frame, byte cap, or timeout; always cancels upstream. */
+export async function readProbeOutcome(response: Response, options: { maxBytes?: number; timeoutMs?: number } = {}): Promise<{ outcome: "verified" | "failed" | "inconclusive"; text: string }> {
+  const maxBytes = options.maxBytes ?? PROBE_MAX_BYTES
+  const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS
+  if (!response.body) return { outcome: "inconclusive", text: "" }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let text = "", bytes = 0
+  const deadline = Date.now() + timeoutMs
+  try {
+    while (true) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) return { outcome: "inconclusive", text }
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("probe timeout")), remaining)),
+      ]).catch(() => null)
+      if (!chunk) return { outcome: "inconclusive", text }
+      if (chunk.done) break
+      bytes += chunk.value.byteLength
+      if (bytes > maxBytes) return { outcome: "inconclusive", text }
+      text += decoder.decode(chunk.value, { stream: true })
+      if (/"type"\s*:\s*"(response\.failed|error)"/.test(text) || /"error"\s*:\s*\{/.test(text))
+        return { outcome: "failed", text }
+      if (text.includes("[DONE]") || /"type"\s*:\s*"response\.completed"/.test(text) || /"finish_reason"\s*:\s*"(stop|length|tool_calls)"/.test(text))
+        return { outcome: "verified", text }
+      if (probeFailureMessage(text)) return { outcome: "failed", text }
+    }
+    text += decoder.decode()
+    if (probeFailureMessage(text) || /"error"\s*:\s*\{/.test(text)) return { outcome: "failed", text }
+    return { outcome: text.trim() ? "verified" : "inconclusive", text }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
+  }
+}
+
 export async function testComboMemberPolicy(member: ComboMember, modelDraft=false): Promise<ComboMemberTestResult> {
   const started = Date.now()
   let customPayload: Record<string, unknown> | undefined
@@ -95,10 +136,13 @@ export async function testComboMemberPolicy(member: ComboMember, modelDraft=fals
       response = (await runInWorkspace(ownerWorkspace, () => proxyToProvider(request, tested, prepared, "openai-chat"))).response
     } else response = (await proxyToProvider(request, tested, prepared, "openai-chat")).response
     if (response.ok) {
-      await response.body?.cancel().catch(() => undefined)
-      return { modelId: member.modelId, status: "verified", httpStatus: response.status, message: "Upstream accepted the streaming member policy.", latencyMs: Date.now() - started }
+      const probe = await readProbeOutcome(response)
+      if (probe.outcome === "verified")
+        return { modelId: member.modelId, status: "verified", httpStatus: response.status, message: "Upstream accepted the streaming member policy.", latencyMs: Date.now() - started }
+      const message = probeFailureMessage(probe.text) || (probe.outcome === "failed" ? "Upstream stream reported failure." : "Probe stream inconclusive within bounds.")
+      return { modelId: member.modelId, status: "unverified", httpStatus: response.status, message, latencyMs: Date.now() - started }
     }
-    const responseText = (await response.text()).slice(0, 500)
+    const responseText = (await readProbeOutcome(response)).text.slice(0, 500)
     const message = probeFailureMessage(responseText) || `Upstream returned ${response.status}.`
     const invalid = response.status === 400 || response.status === 404 || response.status === 422
     return { modelId: member.modelId, status: invalid ? "invalid" : "unverified", httpStatus: response.status, message, latencyMs: Date.now() - started }

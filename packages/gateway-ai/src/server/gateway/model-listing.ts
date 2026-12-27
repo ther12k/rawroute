@@ -13,14 +13,14 @@ export function gatewayModelListing(providers: Provider[], models: Model[], alia
   const codex = providers.find(provider => provider.prefix === "codex")
   const images = imageCatalog(providers, models, accounts)
   const liveModels: Model[] = []
-  const data: Array<{ id: string; object: "model"; created: number; owned_by: string; protocol: string }> = []
+  const data: Array<{ id: string; object: "model"; created: number; owned_by: string; protocol: string; reasoning_efforts?: string[]; context_limit?: number | null }> = []
   function protocolOf(model: Model | undefined, provider?: Provider) {
     // Match inference (model-resolution): override wins except codex provider.
     return (provider?.prefix === "codex" ? provider.protocol : model?.protocolOverride ?? provider?.protocol) || "openai-chat"
   }
   function append(id: string, createdAt: string, provider?: Provider, protocol?: string) {
     if (liveIds.has(id) || images.some(image => image.id === id)) return
-    data.push({ id, object: "model", created: Math.floor(Date.parse(createdAt) / 1000), owned_by: provider?.prefix || "rawroute", protocol: protocol || provider?.protocol || "openai-chat" })
+    data.push({ id, object: "model", created: Math.floor(Date.parse(createdAt) / 1000), owned_by: provider?.prefix || "rawroute", protocol: protocol || provider?.protocol || "openai-chat", reasoning_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], context_limit: null })
   }
 
   // Only index referenced names. Both document and gateway IDs resolve last-wins,
@@ -64,7 +64,7 @@ export function gatewayModelListing(providers: Provider[], models: Model[], alia
   if (codex && codex.enabled && codex.enabledApiKeyCount > 0 && accounts.length) {
     const created = Math.floor(Date.parse(codex.createdAt) / 1000)
     for (const row of realtimeCatalog(codex, liveModels, accounts)) {
-      if (row.status !== "unavailable") data.push({ id: row.id, object: "model", created, owned_by: "codex", protocol: audioUpstreams.has(row.model) ? "openai-audio" : "openai-realtime" })
+      if (row.status !== "unavailable") data.push({ id: row.id, object: "model", created, owned_by: "codex", protocol: audioUpstreams.has(row.model) ? "openai-audio" : "openai-realtime", reasoning_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], context_limit: null })
     }
   }
   data.push(...images)

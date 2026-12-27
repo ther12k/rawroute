@@ -140,10 +140,10 @@ export function liveProvider(providers: Provider[], models: Model[], model: stri
 export function catalogModels(providers: Provider[], models: Model[], aliases: ModelAlias[] = [], combos: ModelCombo[] = [], sharedModels: SharedModelView[] = []) {
   const entries = routingModelCatalog(providers, models, aliases, combos, sharedModels)
     .filter((entry) => entry.available && !builtInCodexModels.some(id => entry.id === "codex/" + id))
-    .map(({ id, created, owned_by, protocol }) => ({ id, object: "model" as const, created, owned_by, protocol }))
+    .map(({ id, created, owned_by, protocol }) => ({ id, object: "model" as const, created, owned_by, protocol, reasoning_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], context_limit: null as number | null }))
   for (const id of builtInCodexModels) {
     const live = liveProvider(providers, models, id)
-    if (live) entries.push({ id: "codex/" + id, object: "model", created: Math.floor(Date.parse(live.provider.createdAt) / 1000), owned_by: "codex", protocol: audioModels.includes(id) ? "openai-audio" : "openai-realtime" })
+    if (live) entries.push({ id: "codex/" + id, object: "model", created: Math.floor(Date.parse(live.provider.createdAt) / 1000), owned_by: "codex", protocol: audioModels.includes(id) ? "openai-audio" : "openai-realtime", reasoning_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], context_limit: null })
   }
   return entries
 }

@@ -54,3 +54,13 @@ test("listing protocol follows protocolOverride and first available combo member
   // First member disabled (anthropic) -> first available member protocol wins.
   expect(rows.find(row => row.id === "combo-x")?.protocol).toBe("openai-responses")
 })
+
+test("listing carries reasoning efforts and honest unknown context", () => {
+  const createdAt = "2025-01-01T00:00:00Z"
+  const provider: Provider = { id: "p", name: "P", prefix: "p", enabled: true, protocol: "openai-chat", createdAt,
+    authType: "bearer", baseUrl: "", headers: {}, apiKeyCount: 1, enabledApiKeyCount: 1, modelCount: 0, enabledModelCount: 0 }
+  const model: Model = { id: "a", gatewayModelId: "p/a", providerId: "p", name: "", enabled: true, upstreamModel: "a", createdAt }
+  const row = gatewayModelListing([provider], [model], [], [], [], [])[0]!
+  expect(row.reasoning_efforts).toContain("high")
+  expect(row.context_limit).toBeNull()
+})
