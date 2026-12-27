@@ -1,4 +1,4 @@
-FROM oven/bun:1.4.2-slim AS dependencies
+FROM oven/bun:1.5.0-slim AS dependencies
 WORKDIR /app
 COPY package.json bun.lock ./
 COPY apps/console/package.json apps/console/
@@ -15,7 +15,7 @@ FROM dependencies AS builder
 COPY . .
 RUN bun run check:architecture && bun run typecheck && bun run build
 
-FROM oven/bun:1.4.2-slim AS runner
+FROM oven/bun:1.5.0-slim AS runner
 ARG DEPLOYMENT_VERSION
 LABEL org.opencontainers.image.source="https://github.com/rasyidrafi/rawroute" \
     org.opencontainers.image.revision=$DEPLOYMENT_VERSION
