@@ -73,23 +73,19 @@ export function exportUsageBuckets(
       : watermark
         ? shiftDay(dayOf(watermark), -Math.max(0, overlapDays))
         : null
-    const rows = db.query(
-      `SELECT * FROM usage_buckets ${floorDay ? "WHERE bucketStart >= ?" : ""}
-       ORDER BY bucketStart, workspaceId, granularity, gatewayKeyId, gatewayModelId`,
-    ).all(...(floorDay ? [`${floorDay}T00:00:00.000Z`] : [])) as Record<string, unknown>[]
-    const byDay = new Map<string, Record<string, unknown>[]>()
-    for (const row of rows) {
-      const day = dayOf(String(row.bucketStart))
-      byDay.set(day, [...(byDay.get(day) ?? []), row])
-    }
+    // Stream rows (iterate, push) — .all() + spread-copy per row was O(n^2).
     const partitions: string[] = []
-    for (const [day, dayRows] of byDay) {
+    let rowCount = 0
+    let lastBucketStart: string | null = null
+    let day: string | null = null
+    let dayRows: Record<string, unknown>[] = []
+    const flushDay = () => {
+      if (!day || !dayRows.length) return
       const name = `usage_buckets-${day}.ndjson`
       const body = dayRows.map((row) => JSON.stringify(row)).join("\n") + "\n"
       const digest = createHash("sha256").update(body).digest("hex")
       writeDurableAtomic(outDir, name, body)
       writeDurableAtomic(outDir, `${name}.sha256`, digest + "\n")
-      // Validate what actually landed before the watermark may cover it.
       const landed = readFileSync(join(outDir, name), "utf8")
       const landedDigest = createHash("sha256").update(landed).digest("hex")
       const landedRows = landed.trim() ? landed.trim().split("\n").length : 0
@@ -97,18 +93,30 @@ export function exportUsageBuckets(
         throw new Error(`Export validation failed for ${name}: sha256/row-count mismatch, watermark not advanced.`)
       }
       partitions.push(name)
+      dayRows = []
     }
-    const exportedThrough = rows.length
-      ? String(rows.at(-1)!.bucketStart)
-      : watermark
+    const query = db.query(
+      `SELECT * FROM usage_buckets ${floorDay ? "WHERE bucketStart >= ?" : ""}
+       ORDER BY bucketStart, workspaceId, granularity, gatewayKeyId, gatewayModelId`,
+    )
+    for (const row of query.iterate(...(floorDay ? [`${floorDay}T00:00:00.000Z`] : [])) as Iterable<Record<string, unknown>>) {
+      const rowDay = dayOf(String(row.bucketStart))
+      if (day !== null && rowDay !== day) flushDay()
+      day = rowDay
+      dayRows.push(row)
+      rowCount++
+      lastBucketStart = String(row.bucketStart)
+    }
+    flushDay()
+    const exportedThrough = rowCount ? lastBucketStart : watermark
     // Watermark last: only durable+validated partitions are covered by it.
     writeDurableAtomic(outDir, "watermark.json", JSON.stringify({
       exportedThrough,
-      rows: rows.length,
+      rows: rowCount,
       overlapDays,
       at: new Date().toISOString(),
     }) + "\n")
-    return { rows: rows.length, partitions, exportedThrough }
+    return { rows: rowCount, partitions, exportedThrough }
   } finally {
     db.close()
   }

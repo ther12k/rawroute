@@ -75,6 +75,95 @@ export interface ComboMemberTestResult {
   latencyMs: number
 }
 
+
+export const PROBE_MAX_BYTES = 65_536
+export const PROBE_TIMEOUT_MS = 5_000
+/** Bounded probe body read: never verified on an unread 200 SSE. Reads until
+ * terminal/error frame, byte cap, or timeout; always cancels upstream. */
+export async function readProbeOutcome(response: Response, options: { maxBytes?: number; timeoutMs?: number } = {}): Promise<{ outcome: "verified" | "failed" | "inconclusive"; text: string }> {
+  const maxBytes = options.maxBytes ?? PROBE_MAX_BYTES
+  const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS
+  if (!response.body) return { outcome: "inconclusive", text: "" }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let text = "", bytes = 0
+  const deadline = Date.now() + timeoutMs
+  // Parse real SSE frames: only a data: payload that is exactly [DONE] or a
+  // JSON terminal/error frame decides. Literal [DONE]/finish_reason inside
+  // model content must not false-positive (Astra P2).
+  const frameOutcome = (frame: string): "verified" | "failed" | undefined => {
+    // SSE event name is authoritative: event: error / response.failed with a
+    // success-looking data payload must never verify (Astra P2).
+    const eventName = frame.split(/\r?\n/).find(line => line.startsWith("event:"))?.slice(6).trim().toLowerCase()
+    if (eventName && ["error", "response.failed", "response.incomplete", "response.cancelled", "response.canceled"].includes(eventName)) return "failed"
+    const data = frame.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trim()).join("\n")
+    if (!data) return undefined
+    if (data === "[DONE]") return "verified"
+    try {
+      const payload = JSON.parse(data) as Record<string, unknown>
+      const type = typeof payload.type === "string" ? payload.type : ""
+      if (["response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error"].includes(type) || payload.error) return "failed"
+      const response = payload.response as { status?: unknown; error?: unknown } | undefined
+      if (response?.error || ["failed", "incomplete", "cancelled", "canceled"].includes(String(response?.status))) return "failed"
+      if (type === "response.completed" && (response?.status === undefined || response.status === "completed")) return "verified"
+      const choices = payload.choices as Array<{ finish_reason?: unknown }> | undefined
+      // Only explicit success terminals verify; finish_reason "error" /
+      // "content_filter" etc. are terminal but not success (Astra P2).
+      if (choices?.some(choice => ["stop", "length", "tool_calls", "function_call"].includes(String(choice.finish_reason)))) return "verified"
+      // Any other explicit finish_reason (content_filter, error, ...) is a
+      // non-success terminal: a following [DONE] must not verify (Astra P2).
+      if (choices?.some(choice => choice.finish_reason != null && choice.finish_reason !== "")) return "failed"
+    } catch { /* partial/non-JSON data frame: no verdict */ }
+    return undefined
+  }
+  const scan = (final: boolean): "verified" | "failed" | undefined => {
+    const frames = text.split(/\r?\n\r?\n/)
+    for (const frame of final ? frames : frames.slice(0, -1)) {
+      const outcome = frameOutcome(frame)
+      if (outcome) return outcome
+    }
+    return undefined
+  }
+  try {
+    while (true) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) return { outcome: "inconclusive", text }
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("probe timeout")), remaining)),
+      ]).catch(() => null)
+      if (!chunk) return { outcome: "inconclusive", text }
+      if (chunk.done) break
+      bytes += chunk.value.byteLength
+      if (bytes > maxBytes) return { outcome: "inconclusive", text }
+      text += decoder.decode(chunk.value, { stream: true })
+      const outcome = scan(false)
+      if (outcome) return { outcome, text }
+    }
+    text += decoder.decode()
+    const outcome = scan(true)
+    if (outcome) return { outcome, text }
+    // Non-stream JSON completion (probe asked accept: application/json).
+    try {
+      const payload = JSON.parse(text) as Record<string, unknown>
+      if (payload.error) return { outcome: "failed", text }
+      // Queued/in-progress JSON (id/status only) is not success; require an
+      // explicit completed status or success finish_reason (Astra P2).
+      const choices = payload.choices as Array<{ finish_reason?: unknown }> | undefined
+      if (choices?.some(choice => ["stop", "length", "tool_calls", "function_call"].includes(String(choice.finish_reason)))) return { outcome: "verified", text }
+      if (choices?.some(choice => choice.finish_reason != null && choice.finish_reason !== "")) return { outcome: "failed", text }
+      if (["incomplete", "cancelled", "canceled"].includes(String(payload.status))) return { outcome: "failed", text }
+      if (payload.status === "completed" && (payload.output || payload.choices)) return { outcome: "verified", text }
+      if (payload.status === "failed") return { outcome: "failed", text }
+    } catch { /* not JSON */ }
+    // EOF with content but no terminal frame is inconclusive, never verified.
+    return { outcome: "inconclusive", text }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
+  }
+}
+
 export async function testComboMemberPolicy(member: ComboMember, modelDraft=false): Promise<ComboMemberTestResult> {
   const started = Date.now()
   let customPayload: Record<string, unknown> | undefined
@@ -95,10 +184,13 @@ export async function testComboMemberPolicy(member: ComboMember, modelDraft=fals
       response = (await runInWorkspace(ownerWorkspace, () => proxyToProvider(request, tested, prepared, "openai-chat"))).response
     } else response = (await proxyToProvider(request, tested, prepared, "openai-chat")).response
     if (response.ok) {
-      await response.body?.cancel().catch(() => undefined)
-      return { modelId: member.modelId, status: "verified", httpStatus: response.status, message: "Upstream accepted the streaming member policy.", latencyMs: Date.now() - started }
+      const probe = await readProbeOutcome(response)
+      if (probe.outcome === "verified")
+        return { modelId: member.modelId, status: "verified", httpStatus: response.status, message: "Upstream accepted the streaming member policy.", latencyMs: Date.now() - started }
+      const message = probeFailureMessage(probe.text) || (probe.outcome === "failed" ? "Upstream stream reported failure." : "Probe stream inconclusive within bounds.")
+      return { modelId: member.modelId, status: "unverified", httpStatus: response.status, message, latencyMs: Date.now() - started }
     }
-    const responseText = (await response.text()).slice(0, 500)
+    const responseText = (await readProbeOutcome(response)).text.slice(0, 500)
     const message = probeFailureMessage(responseText) || `Upstream returned ${response.status}.`
     const invalid = response.status === 400 || response.status === 404 || response.status === 422
     return { modelId: member.modelId, status: invalid ? "invalid" : "unverified", httpStatus: response.status, message, latencyMs: Date.now() - started }
@@ -132,6 +224,7 @@ export async function proxyGatewayRequest(request: Request, path = new URL(reque
   }
   return runWithGatewayAuditIdentity(authenticated.apiKey.id, () => runInWorkspace(authenticated.workspace, () => path.startsWith("/v1/audio/") ? audioRequest(request, path) : proxyGatewayRequestInWorkspace(request, path, authenticated.apiKey)))
     .then(normalizeRoutingFailure)
+    .then(ensureRetryableContract)
     .then(responseWithoutComboHeaders)
 }
 
@@ -194,7 +287,7 @@ export async function normalizeRoutingFailure(response: Response) {
  * resolution, drain and terminal upstream exceptions. Typed classifier on
  * the error body wins over status; combo-terminal means retryable=0. */
 export async function ensureRetryableContract(response: Response): Promise<Response> {
-  if (response.ok || response.headers.has("x-rawroute-retryable")) return response
+  if (response.ok) return response
   const terminal = response.headers.get("x-rawroute-combo-terminal") === "1"
   const contentType = response.headers.get("content-type") || ""
   if (!contentType.includes("json")) {
@@ -203,13 +296,14 @@ export async function ensureRetryableContract(response: Response): Promise<Respo
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
   }
   const body = new Uint8Array(await response.arrayBuffer())
-  const retryable = retryableHeader(response.status, terminal, classifyUpstreamFailure(response.status, body))
+  const existing = response.headers.get("x-rawroute-retryable")
+  const retryable = existing === "0" || existing === "1" ? existing : retryableHeader(response.status, terminal, classifyUpstreamFailure(response.status, body))
   const headers = new Headers(response.headers)
   headers.set("x-rawroute-retryable", retryable)
   headers.delete("content-length")
   try {
     const payload = JSON.parse(new TextDecoder().decode(body)) as { error?: Record<string, unknown> }
-    if (payload && typeof payload === "object" && payload.error && typeof payload.error === "object" && !("retryable" in payload.error)) {
+    if (payload && typeof payload === "object" && payload.error && typeof payload.error === "object" && payload.error.retryable !== (retryable === "1")) {
       payload.error.retryable = retryable === "1"
       return Response.json(payload, { status: response.status, statusText: response.statusText, headers })
     }

@@ -54,3 +54,27 @@ test("listing protocol follows protocolOverride and first available combo member
   // First member disabled (anthropic) -> first available member protocol wins.
   expect(rows.find(row => row.id === "combo-x")?.protocol).toBe("openai-responses")
 })
+
+test("listing carries reasoning efforts and honest unknown context", () => {
+  const createdAt = "2025-01-01T00:00:00Z"
+  const provider: Provider = { id: "p", name: "P", prefix: "p", enabled: true, protocol: "openai-chat", createdAt,
+    authType: "bearer", baseUrl: "", headers: {}, apiKeyCount: 1, enabledApiKeyCount: 1, modelCount: 0, enabledModelCount: 0 }
+  const model: Model = { id: "a", gatewayModelId: "p/a", providerId: "p", name: "", enabled: true, upstreamModel: "a", createdAt }
+  const row = gatewayModelListing([provider], [model], [], [], [], [])[0]!
+  expect(row.reasoning_efforts).toBeUndefined()
+  const proven = gatewayModelListing([provider], [{ ...model, requestDefaults: { reasoning: { mode: "override", effort: "high" } } }], [], [], [], [])[0]!
+  expect(proven.reasoning_efforts).toEqual(["high"]) // default high proves only high, not all seven
+  expect(row.context_limit).toBeNull()
+})
+
+test("combo member alias resolves target protocol; audio/realtime have no reasoning", () => {
+  const createdAt = "2025-01-01T00:00:00Z"
+  const provider: Provider = { id: "p", name: "P", prefix: "p", enabled: true, protocol: "openai-chat", createdAt,
+    authType: "bearer", baseUrl: "", headers: {}, apiKeyCount: 1, enabledApiKeyCount: 1, modelCount: 0, enabledModelCount: 0 }
+  const model: Model = { id: "a", gatewayModelId: "p/a", providerId: "p", name: "", enabled: true, upstreamModel: "a", createdAt, protocolOverride: "anthropic-messages" }
+  const aliases = [{ id: "al", alias: "alias-a", name: "", targetModelId: "a", createdAt }]
+  const combos = [{ id: "c", combo: "combo-alias", name: "", createdAt, members: [{ modelId: "alias-a" }] }]
+  const rows = gatewayModelListing([provider], [model], aliases, combos, [], [])
+  expect(rows.find(row => row.id === "combo-alias")?.protocol).toBe("anthropic-messages")
+  expect(rows.filter(row => ["openai-audio", "openai-realtime"].includes(row.protocol)).every(row => row.reasoning_efforts === undefined)).toBe(true)
+})

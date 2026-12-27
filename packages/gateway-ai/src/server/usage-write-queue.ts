@@ -21,6 +21,7 @@ interface Pending<T, R> {
 export class MicroBatchQueue<T, R> {
   private pending: Pending<T, R>[] = []
   private waiters: Array<() => void> = []
+  private reserved = 0
   private timer: ReturnType<typeof setTimeout> | undefined
   private flushing: Promise<void> | undefined
 
@@ -32,9 +33,25 @@ export class MicroBatchQueue<T, R> {
   get size() { return this.pending.length }
 
   async enqueue(item: T): Promise<R> {
-    while (this.pending.length >= this.options.maxQueue) {
+    // Reserved slots stop thundering-herd waiters exceeding capacity.
+    while (this.pending.length + this.reserved >= this.options.maxQueue) {
       await new Promise<void>((resolve) => this.waiters.push(resolve))
     }
+    this.reserved++
+    let released = false
+    const release = () => { if (!released) { released = true; this.reserved--; this.releaseWaiters() } }
+    try {
+      const result = this.enqueueReserved(item)
+      // Item is in pending now; holding the reservation too would
+      // double-count it against capacity. Release exactly once: a later
+      // commit failure must not release again (reserved went negative,
+      // over-admitting past maxQueue — Astra P2).
+      release()
+      return await result
+    } catch (error) { release(); throw error }
+  }
+
+  private enqueueReserved(item: T): Promise<R> {
     return new Promise<R>((resolve, reject) => {
       this.pending.push({ item, resolve, reject })
       if (this.pending.length >= this.options.maxBatch) void this.flush()
@@ -72,7 +89,7 @@ export class MicroBatchQueue<T, R> {
   }
 
   private releaseWaiters() {
-    const waiters = this.waiters.splice(0)
-    for (const wake of waiters) wake()
+    const slots = Math.max(0, this.options.maxQueue - this.pending.length - this.reserved)
+    for (const wake of this.waiters.splice(0, slots)) wake()
   }
 }

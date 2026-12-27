@@ -5,7 +5,7 @@ import { configurePlatformServer, resetWorkspacesForTests } from "@rawroute/plat
 import { runInWorkspace } from "@rawroute/platform/server/workspace-context"
 import { resetAnalyticsForTests } from "../analytics"
 import { _resetMemoryBackend, upsertModel, upsertProvider, upsertProviderApiKey } from "../store"
-import { ensureRetryableContract, proxyGatewayRequestInWorkspace } from "./gateway"
+import { ensureRetryableContract, normalizeRoutingFailure, proxyGatewayRequestInWorkspace } from "./gateway"
 
 const workspace = { id: DEFAULT_WORKSPACE_ID, storageMode: "scoped" as const }
 
@@ -56,4 +56,16 @@ test("ensureRetryableContract: typed class wins, terminal wins, existing marker 
   const terminal = await ensureRetryableContract(Response.json({ error: { message: "gone" } }, { status: 503, headers: { "x-rawroute-combo-terminal": "1" } }))
   expect(terminal.headers.get("x-rawroute-retryable")).toBe("0")
   expect((await terminal.json()).error.retryable).toBe(false)
+})
+
+test("503 from normalizeRoutingFailure carries header and body retryable consistently", async () => {
+  const normalized = await normalizeRoutingFailure(Response.json(
+    { error: { code: "model_cooldown", message: "cooldown is still active" } }, { status: 429 }))
+  expect(normalized.status).toBe(503)
+  const ensured = await ensureRetryableContract(normalized)
+  expect(ensured.headers.get("x-rawroute-retryable")).toBe("1")
+  expect((await ensured.json()).error.retryable).toBe(true)
+  const headerOnly = await ensureRetryableContract(Response.json(
+    { error: { message: "draining" } }, { status: 503, headers: { "x-rawroute-retryable": "1" } }))
+  expect((await headerOnly.json()).error.retryable).toBe(true)
 })

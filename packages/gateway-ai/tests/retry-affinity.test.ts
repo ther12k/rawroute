@@ -364,7 +364,7 @@ test("Codex one-shot probe sends the same account before alternate", async () =>
 })
 
 
-test("24th failure stops without another probe wait", async () => {
+test("per-target cap 8 dispatch stops without another probe wait", async () => {
   const model = await runInWorkspace(workspace, async () => (await makeModel("a")).modelId)
   const originalWait = GatewayRetry.prototype.waitForProbe
   const originalRound = GatewayRetry.prototype.nextRound
@@ -382,7 +382,7 @@ test("24th failure stops without another probe wait", async () => {
   globalThis.fetch = (async () => { calls++; return Response.json({ error: "unavailable" }, { status: 503, headers: { "retry-after": "1" } }) }) as unknown as typeof fetch
   try {
     expect((await invoke(model, true)).status).toBe(503)
-    expect(calls).toBe(24)
+    expect(calls).toBe(8) // MAX_PER_TARGET cap, not 24 global dispatches
   } finally { wait.mockRestore(); round.mockRestore(); now.mockRestore() }
 })
 
