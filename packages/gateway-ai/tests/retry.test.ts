@@ -318,3 +318,23 @@ test("403 API key valid but model disabled does not ban credential", async () =>
   expect(retry.canDispatch(keyA)).toBe(false)
   expect(retry.canDispatch(keyB)).toBe(true)
 })
+
+test("403 API key access disabled for model A only does not ban credential", async () => {
+  const { GatewayRetry } = await import("../src/server/gateway/retry")
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 403, new Headers(), "credential", '{"error":{"message":"API key access disabled for model A only"}}')).toBe(false)
+  expect(retry.canDispatch(keyA)).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(true)
+})
+test("403 explicit credential revocation still bans credential-wide", async () => {
+  const { GatewayRetry } = await import("../src/server/gateway/retry")
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 403, new Headers(), "credential", '{"error":{"message":"API key revoked"}}')).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(false)
+})

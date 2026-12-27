@@ -38,13 +38,17 @@ export class MicroBatchQueue<T, R> {
       await new Promise<void>((resolve) => this.waiters.push(resolve))
     }
     this.reserved++
+    let released = false
+    const release = () => { if (!released) { released = true; this.reserved--; this.releaseWaiters() } }
     try {
       const result = this.enqueueReserved(item)
       // Item is in pending now; holding the reservation too would
-      // double-count it against capacity (Astra P3).
-      this.reserved--; this.releaseWaiters()
+      // double-count it against capacity. Release exactly once: a later
+      // commit failure must not release again (reserved went negative,
+      // over-admitting past maxQueue — Astra P2).
+      release()
       return await result
-    } catch (error) { this.reserved--; this.releaseWaiters(); throw error }
+    } catch (error) { release(); throw error }
   }
 
   private enqueueReserved(item: T): Promise<R> {

@@ -38,3 +38,12 @@ test("queued JSON and finish_reason error are never verified", async () => {
   expect((await readProbeOutcome(Response.json({ choices: [{ finish_reason: "error" }] }))).outcome).toBe("failed")
   expect((await readProbeOutcome(Response.json({ id: "resp_1", status: "completed", output: [] }))).outcome).toBe("verified")
 })
+
+test("content_filter finish then [DONE] is failed, not verified", async () => {
+  const r = await readProbeOutcome(sse('data: {"choices":[{"finish_reason":"content_filter"}]}\n\ndata: [DONE]\n\n'))
+  expect(r.outcome).toBe("failed")
+})
+test("response.incomplete then [DONE] is failed, not verified", async () => {
+  const r = await readProbeOutcome(sse('data: {"type":"response.incomplete","response":{"status":"incomplete"}}\n\ndata: [DONE]\n\n'))
+  expect(r.outcome).toBe("failed")
+})

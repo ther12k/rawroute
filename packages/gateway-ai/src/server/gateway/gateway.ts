@@ -98,15 +98,17 @@ export async function readProbeOutcome(response: Response, options: { maxBytes?:
     try {
       const payload = JSON.parse(data) as Record<string, unknown>
       const type = typeof payload.type === "string" ? payload.type : ""
-      if (type === "response.failed" || type === "error" || payload.error) return "failed"
+      if (["response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error"].includes(type) || payload.error) return "failed"
       const response = payload.response as { status?: unknown; error?: unknown } | undefined
-      if (response?.error || response?.status === "failed") return "failed"
+      if (response?.error || ["failed", "incomplete", "cancelled", "canceled"].includes(String(response?.status))) return "failed"
       if (type === "response.completed" && (response?.status === undefined || response.status === "completed")) return "verified"
       const choices = payload.choices as Array<{ finish_reason?: unknown }> | undefined
       // Only explicit success terminals verify; finish_reason "error" /
       // "content_filter" etc. are terminal but not success (Astra P2).
       if (choices?.some(choice => ["stop", "length", "tool_calls", "function_call"].includes(String(choice.finish_reason)))) return "verified"
-      if (choices?.some(choice => choice.finish_reason === "error")) return "failed"
+      // Any other explicit finish_reason (content_filter, error, ...) is a
+      // non-success terminal: a following [DONE] must not verify (Astra P2).
+      if (choices?.some(choice => choice.finish_reason != null && choice.finish_reason !== "")) return "failed"
     } catch { /* partial/non-JSON data frame: no verdict */ }
     return undefined
   }
@@ -145,7 +147,8 @@ export async function readProbeOutcome(response: Response, options: { maxBytes?:
       // explicit completed status or success finish_reason (Astra P2).
       const choices = payload.choices as Array<{ finish_reason?: unknown }> | undefined
       if (choices?.some(choice => ["stop", "length", "tool_calls", "function_call"].includes(String(choice.finish_reason)))) return { outcome: "verified", text }
-      if (choices?.some(choice => choice.finish_reason === "error")) return { outcome: "failed", text }
+      if (choices?.some(choice => choice.finish_reason != null && choice.finish_reason !== "")) return { outcome: "failed", text }
+      if (["incomplete", "cancelled", "canceled"].includes(String(payload.status))) return { outcome: "failed", text }
       if (payload.status === "completed" && (payload.output || payload.choices)) return { outcome: "verified", text }
       if (payload.status === "failed") return { outcome: "failed", text }
     } catch { /* not JSON */ }

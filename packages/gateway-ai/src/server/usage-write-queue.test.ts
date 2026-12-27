@@ -78,3 +78,26 @@ test("backpressure: many waiters never exceed capacity", async () => {
   clearInterval(sampler)
   expect(maxSize).toBeLessThanOrEqual(2)
 })
+
+test("commit failure releases reservation exactly once (64 rejected, capacity intact)", async () => {
+  let fail = true
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const queue = new MicroBatchQueue<number, number>(async (items) => {
+    if (fail) throw new Error("commit failed")
+    await gate
+    return items
+  }, { maxBatch: 64, maxQueue: 64, flushDelayMs: 1 })
+  const rejected = await Promise.allSettled(Array.from({ length: 64 }, (_, i) => queue.enqueue(i)))
+  expect(rejected.every(r => r.status === "rejected")).toBe(true)
+  fail = false
+  const admitted = Array.from({ length: 64 }, (_, i) => queue.enqueue(i))
+  let extraDone = false
+  const extra = queue.enqueue(999).then(v => { extraDone = true; return v })
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect(queue.size).toBeLessThanOrEqual(64)
+  expect(extraDone).toBe(false)
+  release()
+  expect(await Promise.all(admitted)).toEqual(Array.from({ length: 64 }, (_, i) => i))
+  expect(await extra).toBe(999)
+})

@@ -199,8 +199,15 @@ export class GatewayRetry {
       this.block(key)
       // "API key valid but model disabled" is model-scoped, not a credential
       // ban (Astra P2): a disabled/not-enabled model never bans the key.
+      // "API key access disabled for model A only" is model-scoped: scope
+      // words (for model / model ... / only) beat the credential noun.
+      // Credential-wide ban needs explicit revocation evidence (Astra P2).
       const modelScoped = /model[^."]{0,40}(disabled|not enabled|not permitted|not available|no access)/.test(text)
-      if (!modelScoped && /(api[ _-]?key|credential|account|token|key)[^."]{0,40}(revoked|disabled|suspended|deactivated|closed|terminated)|(revoked|deactivated)[^."]{0,40}(api[ _-]?key|credential|account|token|key)/.test(text)) {
+        || /(disabled|not enabled|no access|not permitted)[^."]{0,40}(for|to) (the )?model/.test(text)
+        || /\bonly\b[^."]{0,20}model|model[^."]{0,20}\bonly\b/.test(text)
+      const explicitRevocation = /(api[ _-]?key|credential|account|token|key)[^."]{0,40}(revoked|suspended|deactivated|closed|terminated)|(revoked|deactivated|suspended|terminated)[^."]{0,40}(api[ _-]?key|credential|account|token|key)/.test(text)
+        || (!modelScoped && /(api[ _-]?key|credential|account|token|key)[^."]{0,40}disabled/.test(text))
+      if (!modelScoped && explicitRevocation) {
         const credential = this.credentialKey(key)
         if (credential) this.blockedCredentials.add(credential)
       }
