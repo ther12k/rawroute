@@ -19,6 +19,7 @@ import { requestServiceTier, serviceTierProfile } from "../contracts/service-tie
 import { isOpenAiCodexModel, predictPayloadCalibratedCost, type PayloadUsageSample } from "./usage-prediction"
 import { addZonedDays, addZonedMonths, formatAppTrendBucket, getAppTimeZone, mondayInAppTimeZone, startOfZonedDay, startOfZonedMonth, startOfZonedYear, startOfZonedHour, zonedDateStringToDate } from "@rawroute/platform/server/timezone"
 import { recordLog } from "./logging"
+import { MicroBatchQueue } from "./usage-write-queue"
 import { listSharedModelsForRecipient } from "./model-shares"
 import type { BudgetBeyondLimitsSettings, BudgetBypassSession, BudgetUnlimitedSettings, BudgetWindow, BudgetWindowAnchor, DashboardPayload, DashboardQuery, GatewayKeyBudget, ModelOwnedPricingVersion, UsageEvent } from "../contracts/domain"
 import { currentWorkspaceId } from "@rawroute/platform/server/workspace-context"
@@ -504,12 +505,37 @@ export interface BudgetUsageContext {
 
 
 
-function isAlreadyExistsError(error: unknown) {
-  const code = (error as { code?: unknown } | null)?.code
-  return code === "DOCUMENT_EXISTS"
-}
 
 /** The captured admission window is not an ingestion-time financial authority. */
+interface QueuedUsageWrite { collectionPath: string; event: UsageEvent }
+let usageQueue: MicroBatchQueue<QueuedUsageWrite, boolean> | undefined
+/**
+ * Group-commit: concurrent usage events share one SQLite transaction/fsync.
+ * Each caller still awaits its own commit, so billing durability is unchanged;
+ * duplicate ids (retry) resolve as not-inserted without failing the batch.
+ */
+function usageWriteQueue() {
+  return usageQueue ||= new MicroBatchQueue<QueuedUsageWrite, boolean>(async (writes) => {
+    const inserted = new Array<boolean>(writes.length).fill(false)
+    await db().runTransaction(async (transaction) => {
+      const seen = new Set<string>()
+      for (const [index, write] of writes.entries()) {
+        const reference = db().collection(write.collectionPath).doc(write.event.id)
+        if (seen.has(reference.path)) continue
+        seen.add(reference.path)
+        if ((await transaction.get(reference)).exists) continue
+        transaction.create(reference, write.event)
+        inserted[index] = true
+      }
+    })
+    return inserted
+  }, {
+    maxBatch: Math.max(1, Number(process.env.RAWROUTE_USAGE_WRITE_BATCH_SIZE) || 64),
+    maxQueue: Math.max(64, Number(process.env.RAWROUTE_USAGE_WRITE_QUEUE_MAX) || 1024),
+    flushDelayMs: Math.max(0, Number(process.env.RAWROUTE_USAGE_WRITE_BATCH_MS ?? 2) || 0),
+  })
+}
+
 export async function recordUsageEvent(event: UsageEvent, budgetUsageContext?: BudgetUsageContext | null) {
   void budgetUsageContext
   if (isMemory()) {
@@ -522,8 +548,8 @@ export async function recordUsageEvent(event: UsageEvent, budgetUsageContext?: B
     indexed.add(event.id)
     memory.eventsByHour.set(hour, indexed)
   } else {
-    try { await eventsRef().doc(event.id).create(event) }
-    catch (error) { if (!isAlreadyExistsError(error)) throw error; return event }
+    const inserted = await usageWriteQueue().enqueue({ collectionPath: eventsRef().path, event })
+    if (!inserted) return event
   }
   rememberUsagePrediction(event)
   invalidateUsageReadCaches()
