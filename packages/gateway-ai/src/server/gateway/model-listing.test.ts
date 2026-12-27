@@ -41,3 +41,16 @@ test("public listing preserves catalog order, target identity and current share 
     check()
   })
 })
+
+test("listing protocol follows protocolOverride and first available combo member", () => {
+  const createdAt = "2025-01-01T00:00:00Z"
+  const provider: Provider = { id: "p", name: "P", prefix: "p", enabled: true, protocol: "openai-chat", createdAt,
+    authType: "bearer", baseUrl: "", headers: {}, apiKeyCount: 1, enabledApiKeyCount: 1, modelCount: 0, enabledModelCount: 0 }
+  const base: Model = { id: "a", gatewayModelId: "p/a", providerId: "p", name: "", enabled: true, upstreamModel: "a", createdAt, protocolOverride: "openai-responses" }
+  const disabled: Model = { ...base, id: "b", gatewayModelId: "p/b", upstreamModel: "b", enabled: false, protocolOverride: "anthropic-messages" }
+  const combos = [{ id: "c1", combo: "combo-x", name: "", createdAt, members: [{ modelId: "b" }, { modelId: "a" }] }]
+  const rows = gatewayModelListing([provider], [base, disabled], [], combos, [], [])
+  expect(rows.find(row => row.id === "p/a")?.protocol).toBe("openai-responses")
+  // First member disabled (anthropic) -> first available member protocol wins.
+  expect(rows.find(row => row.id === "combo-x")?.protocol).toBe("openai-responses")
+})
