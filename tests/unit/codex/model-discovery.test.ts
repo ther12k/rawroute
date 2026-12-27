@@ -355,10 +355,11 @@ test("fixed catalog link follows the exact OpenAI match and locks catalog and pr
   const { clearModelsDevCanonicalCache } = await import("../../../packages/gateway-ai/src/server/models-dev")
   const { isFixedCatalogModel } = await import("../../../packages/gateway-ai/src/contracts/catalog")
   const originalFetch = globalThis.fetch
+  let catalogFetches = 0
   clearModelsDevCanonicalCache()
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = new URL(input instanceof Request ? input.url : String(input))
-    if (url.href === "https://models.dev/experimental/v2.0/api.json") return Response.json(modelsDevCatalog)
+    if (url.href === "https://models.dev/experimental/v2.0/api.json") { catalogFetches += 1; return Response.json(modelsDevCatalog) }
     return originalFetch(input)
   }) as typeof fetch
   try {
@@ -368,6 +369,7 @@ test("fixed catalog link follows the exact OpenAI match and locks catalog and pr
       { slug: "future-model", display_name: "Future model", visibility: "list", supported_in_api: true },
     ] }))
     expect(await refreshCodexModels(true)).toMatchObject({ added: 2 })
+    expect(catalogFetches).toBeGreaterThan(0) // replacement fetch used, no live models.dev call
     const models = await listProviderModels(provider.id)
     const fixed = models.find(model => model.gatewayModelId === "codex/gpt-5.5")!
     const unmatched = models.find(model => model.gatewayModelId === "codex/future-model")!
@@ -406,16 +408,18 @@ test("custom models stay fully editable and a gone discovered model unlocks and 
   const { clearModelsDevCanonicalCache } = await import("../../../packages/gateway-ai/src/server/models-dev")
   const { isFixedCatalogModel, canRemoveManagedModel } = await import("../../../packages/gateway-ai/src/contracts/catalog")
   const originalFetch = globalThis.fetch
+  let catalogFetches = 0
   clearModelsDevCanonicalCache()
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = new URL(input instanceof Request ? input.url : String(input))
-    if (url.href === "https://models.dev/experimental/v2.0/api.json") return Response.json(modelsDevCatalog)
+    if (url.href === "https://models.dev/experimental/v2.0/api.json") { catalogFetches += 1; return Response.json(modelsDevCatalog) }
     return originalFetch(input)
   }) as typeof fetch
   try {
     const { provider } = await setup()
     mocks.upstream.mockResolvedValue(Response.json({ models: [{ slug: "gpt-5.5", display_name: "GPT-5.5", visibility: "list", supported_in_api: true }] }))
     await refreshCodexModels(true)
+    expect(catalogFetches).toBeGreaterThan(0) // replacement fetch used, no live models.dev call
     const [fixed] = await listProviderModels(provider.id)
     expect(isFixedCatalogModel(fixed)).toBe(true)
     expect(canRemoveManagedModel(fixed)).toBe(false)

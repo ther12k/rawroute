@@ -1,12 +1,15 @@
-import { providerFailureKind } from "@zenmux/rosetta-ai/rawroute"
+import { confirmedLimitError, providerFailureKind, routingErrorCode, routingErrorMessage } from "@zenmux/rosetta-ai/rawroute"
 
 const MAX_DISPATCHES = 24
+// Never burn all 24 dispatches on one credential/target (P1: invalid key
+// retried 24x over ~83s). Quota-probe patience stays, bounded per target.
+const MAX_PER_TARGET = 8
 const BACKOFF_MS = [500, 1_000, 2_000, 4_000] as const
 const CONCURRENCY_POLL_MS = [250, 500, 1_000] as const
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 const LONG_WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
-type Target = { count: number; normalAt: number; hintAt: number; hintDelay: number; patience: number; probePending: boolean }
+type Target = { count: number; nonQuotaCount: number; normalAt: number; hintAt: number; hintDelay: number; patience: number; probePending: boolean }
 
 export type UpstreamFailureClass = "quota" | "credential" | "retryable" | "non-retryable"
 
@@ -18,13 +21,84 @@ export type GatewayRetryOptions = {
   wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>
 }
 
+export type FailureScope = "credential" | "model" | "request"
+
+/** Extract bounded human message text from a provider error body. */
+function failureMessage(body: Uint8Array | string): string {
+  const text = (typeof body === "string" ? body : new TextDecoder().decode(body)).slice(0, 8192)
+  try {
+    const payload: unknown = JSON.parse(text)
+    const messages: string[] = []
+    const walk = (value: unknown, depth: number) => {
+      if (depth > 5 || messages.length > 8) return
+      if (typeof value === "string") { messages.push(value); return }
+      if (!value || typeof value !== "object") return
+      const record = value as Record<string, unknown>
+      for (const field of ["message", "detail", "error", "details"]) walk(record[field], depth + 1)
+    }
+    walk(payload, 0)
+    if (messages.length) return messages.join(". ").toLowerCase()
+  } catch { /* raw text body */ }
+  return text.toLowerCase()
+}
+
+/**
+ * One scope decision for every consumer (classifier + quarantine), clause by
+ * clause — not per-case regex variations. A clause is credential-wide only
+ * when a credential noun is revoked/disabled/invalid without a model scope
+ * in that same clause; a separate clause (split on . ; : or newline) is
+ * judged on its own, so "Access to model A denied: API key revoked"
+ * quarantines while "API key revoked for model A" stays model-scoped.
+ * Request-parameter clauses (max_tokens invalid) are request scope, never
+ * credential: "token" inside max_tokens is a parameter name, not a credential.
+ */
+export function failureScope(body: Uint8Array | string): FailureScope | undefined {
+  const clauses = failureMessage(body).split(/[.;:\n]/).map(clause => clause.trim()).filter(Boolean)
+  let scope: FailureScope | undefined
+  for (const clause of clauses) {
+    const modelScoped = /\bmodel\b/.test(clause)
+      && /(denied|disabled|not permitted|not enabled|not available|no access|revoked|suspended|deactivated|terminated|access)/.test(clause)
+    const credentialWide = !modelScoped
+      && /(api[ _-]?key|credential|account|\btoken\b|\bkey\b)[^"]{0,60}(revoked|suspended|deactivated|terminated|disabled|invalid|expired|closed)/.test(clause)
+    const requestInvalid = /(max[_ ]?tokens?|temperature|top[_ ]?p|parameter|field|value|request)[^"]{0,60}(invalid|must|exceed|too (large|small|long)|out of range|not supported)/.test(clause)
+      || /(invalid|unsupported)[^"]{0,40}(max[_ ]?tokens?|parameter|field|value|request)/.test(clause)
+    if (credentialWide) return "credential"
+    if (modelScoped) scope = "model"
+    else if (requestInvalid && !scope) scope = "request"
+  }
+  return scope
+}
+
 /** Classifies only bounded provider error bodies; opaque errors use their status. */
 export function classifyUpstreamFailure(status: number, body: Uint8Array | string): UpstreamFailureClass {
   if (status === 402) return "quota"
   if (status < 400 || status > 599) return "non-retryable"
-
-  const fallback = status === 400 || status === 422 ? "non-retryable" : "retryable"
-  return providerFailureKind(body) || fallback
+  const fallback = status === 408 || status === 409 || status === 425 || status === 429 || status >= 500
+    ? "retryable" : "non-retryable"
+  // Typed quota / rate-limit wins over request-invalid wording in the same
+  // body (Astra 89): 429 requests-per-minute stays retryable and
+  // quota_exceeded (400 or 429) stays quota so an alternate credential is
+  // tried, even when the message also says the request was invalid.
+  const typed = providerFailureKind(body)
+  if (typed === "quota") return "quota"
+  const text = (typeof body === "string" ? body : new TextDecoder().decode(body)).slice(0, 8192)
+  let payload: unknown
+  try { payload = JSON.parse(text) } catch { payload = undefined }
+  const code = payload === undefined ? undefined : routingErrorCode(payload)
+  const message = payload === undefined ? text.toLowerCase() : routingErrorMessage(payload).toLowerCase()
+  if (confirmedLimitError(code, message)) {
+    return /quota|usage_limit|insufficient/.test(code || "") || /quota exceeded|insufficient quota/.test(message) ? "quota" : "retryable"
+  }
+  const scope = failureScope(body)
+  // Request-parameter invalid (400 max_tokens) is never a credential failure,
+  // even if a typed code or the word "token" appears in the body.
+  if (scope === "request") return "non-retryable"
+  if (typed) return typed
+  // Untyped credential/model bodies: 403 {"message":"API key revoked"} has no
+  // code/type, so providerFailureKind misses it. Same scope decision as the
+  // quarantine path, auth-ish statuses only.
+  if ((status === 400 || status === 401 || status === 403 || status === 422) && scope) return "credential"
+  return fallback
 }
 
 /** Request-local retry and admission pacing. */
@@ -50,6 +124,14 @@ export class GatewayRetry {
   round = 0
   private readonly blocked = new Set<string>()
   private readonly invalidModels = new Set<string>()
+  private readonly blockedCredentials = new Set<string>()
+
+  private credentialKey(key: string) {
+    try {
+      const parts: unknown = JSON.parse(key)
+      return Array.isArray(parts) && parts.length >= 4 ? JSON.stringify([parts[0], parts[1], parts[3]]) : undefined
+    } catch { return undefined }
+  }
 
   private modelKey(key: string) {
     try {
@@ -86,6 +168,9 @@ export class GatewayRetry {
   canDispatch(key: string) {
     if (this.pinned && this.pinned !== key) return false
     if (this.dispatches >= MAX_DISPATCHES || this.blocked.has(key) || this.admissionBlockedTargets.has(key)) return false
+    const credential = this.credentialKey(key)
+    if (credential && this.blockedCredentials.has(credential)) return false
+    if ((this.targets.get(key)?.nonQuotaCount || 0) >= MAX_PER_TARGET) return false
     // Only decode credential keys after a model-wide rejection in this request.
     if (this.invalidModels.size && this.invalidModels.has(this.modelKey(key))) return false
     const target = this.targets.get(key)
@@ -136,7 +221,7 @@ export class GatewayRetry {
 
   dispatched(key: string) {
     const target = this.targets.get(key)
-    this.targets.set(key, { count: (target?.count || 0) + 1, normalAt: 0, hintAt: 0, hintDelay: 0, patience: target?.patience ?? (this.inputTokens >= 80_000 ? 60_000 : 15_000), probePending: false })
+    this.targets.set(key, { count: (target?.count || 0) + 1, nonQuotaCount: target?.nonQuotaCount || 0, normalAt: 0, hintAt: 0, hintDelay: 0, patience: target?.patience ?? (this.inputTokens >= 80_000 ? 60_000 : 15_000), probePending: false })
     this.cursor = key
     this.wakeTarget = undefined
     this.dispatches++
@@ -162,12 +247,30 @@ export class GatewayRetry {
     if (reason !== "rpm_limit") this.concurrencyBlocked = true
   }
 
-  failed(key: string, status: number, headers: Headers, failureClass?: UpstreamFailureClass) {
+  failed(key: string, status: number, headers: Headers, failureClass?: UpstreamFailureClass, body?: Uint8Array | string) {
     const target = this.targets.get(key)
     if (!target) return false
-    if ((status === 400 || status === 422) && failureClass === "credential") {
+    // Credential failures fail fast (Neon): static-key 401 quarantines the
+    // credential for this request across models, never same-key retry.
+    // OAuth refresh happens before dispatch (expired-session check), so an
+    // in-request 401 means refresh already failed or key is dead: fail over.
+    if (status === 401 || ((status === 400 || status === 403 || status === 422) && failureClass === "credential")) {
       this.block(key)
+      // Credential-wide ban only on credential scope; model scope (422/403
+      // access-to-model denied) blocks just this (credential, model) target,
+      // never other models on the same credential. Typed credential codes
+      // with no scoped message (invalid_api_key) still ban credential-wide.
+      const scope = body === undefined ? undefined : failureScope(body)
+      if (status === 401 || scope === "credential" || scope === undefined) {
+        const credential = this.credentialKey(key)
+        if (credential) this.blockedCredentials.add(credential)
+      }
       return false
+    }
+    // Quota failures keep designed probe patience; other failures cap per target.
+    if (failureClass !== "quota" && status !== 429) {
+      target.nonQuotaCount += 1
+      if (target.nonQuotaCount >= MAX_PER_TARGET) { this.block(key); return false }
     }
     if ((status === 400 || status === 422) && failureClass === "non-retryable") {
       const model = this.modelKey(key)

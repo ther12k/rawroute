@@ -198,8 +198,13 @@ export class ResponseStateCache {
         let terminal: { event: string; data: Json; response: Json } | undefined
         let invalid = false
         let ended = false
-        let terminalTail = ""
         let upstreamId: string | undefined
+        // OPEN -> COMMITTING -> COMMITTED|FAILED at the terminal event:
+        // state is committed (or rejected) before response.completed is
+        // enqueued, instead of holding the terminal event until upstream
+        // close (finding #3). Frames after the terminal event are forwarded
+        // but cannot revoke a committed response.
+        let phase: "OPEN" | "COMMITTING" | "COMMITTED" | "FAILED" = "OPEN"
         const openTools = new Set<string>()
         const decoder = new TextDecoder("utf-8", { fatal: true })
         const consume = (controller: TransformStreamDefaultController<Uint8Array>) => {
@@ -209,14 +214,7 @@ export class ResponseStateCache {
             pending = frame.rest
             if ((frame.frame?.length ?? 0) > maxFrameLength) throw new Error("Responses event exceeds gateway state framing limit.")
             const event = frame.event
-            const hold = terminal !== undefined
-            const write = (text: string, terminal = hold) => {
-              if (!terminal) controller.enqueue(encoder.encode(text))
-              else {
-                terminalTail += text
-                if (terminalTail.length > maxFrameLength) throw new Error("Responses terminal events exceed gateway state framing limit.")
-              }
-            }
+            const write = (text: string) => controller.enqueue(encoder.encode(text))
             if (!event || event.data.trim() === "[DONE]") {
               if (event) ended = true
               write(frame.frame ?? "")
@@ -247,8 +245,14 @@ export class ResponseStateCache {
               if (upstreamId !== undefined && data.response_id !== upstreamId && data.response_id !== id) invalid = true
               data.response_id = id
             }
-            if (!terminal && data.type === "response.completed" && response) terminal = { event: event.event, data, response }
-            else write(render(event.event, data))
+            if (!terminal && data.type === "response.completed" && response) {
+              terminal = { event: event.event, data, response }
+              phase = "COMMITTING"
+              const stored = !!upstreamId && !invalid && !openTools.size && save(response)
+              phase = stored ? "COMMITTED" : "FAILED"
+              data.response = rewrite(response, stored)
+              write(render(event.event, data))
+            } else write(render(event.event, data))
           }
           if (pending.length > maxFrameLength) throw new Error("Responses event exceeds gateway state framing limit.")
         }
@@ -257,16 +261,9 @@ export class ResponseStateCache {
           flush(controller) {
             pending += decoder.decode()
             consume(controller)
-            if (pending.length) invalid = true
-            // Commit or reject state before exposing the terminal event to clients.
-            if (terminal) {
-              const stored = !!upstreamId && !invalid && !openTools.size && save(terminal.response)
-              terminal.data.response = rewrite(terminal.response, stored)
-              controller.enqueue(encoder.encode(render(terminal.event, terminal.data)))
-            }
-            if (terminalTail || pending) controller.enqueue(encoder.encode(terminalTail + pending))
+            if (pending) controller.enqueue(encoder.encode(pending))
           },
-        }))
+        }, { highWaterMark: 1 }, { highWaterMark: 0 }))
       },
     }
   }

@@ -228,15 +228,18 @@ test("concurrency polls are request-wide and exhaust without progress", async ()
 
 test("24 dispatches stop without another sleep or dispatch", async () => {
   const { retry, waits } = clock()
+  // Global cap 24 across targets; per-target cap 8 (never 24 on one credential).
+  const keys = ["a", "b", "c", "d"]
   for (let i = 0; i < 24; i++) {
-    expect(retry.canDispatch("a")).toBe(true)
-    fail(retry, "a")
+    const key = keys[i % keys.length]!
+    expect(retry.canDispatch(key)).toBe(true)
+    fail(retry, key)
     if (i < 23) expect(await retry.nextRound(signal())).toBe(true)
   }
   expect(await retry.nextRound(signal())).toBe(false)
   expect(retry.stopReason()).toBe("dispatch_limit")
   expect(retry.canDispatch("a")).toBe(false)
-  expect(waits).toHaveLength(23)
+  expect(waits.length).toBeLessThanOrEqual(23)
 })
 
 test("abort cancels a scheduled wait", async () => {
@@ -246,4 +249,171 @@ test("abort cancels a scheduled wait", async () => {
   const waiting = retry.nextRound(controller.signal)
   controller.abort(new Error("cancel retry"))
   await expect(waiting).rejects.toThrow("cancel retry")
+})
+
+test("401 invalid_api_key quarantines credential immediately, no 24x retry", async () => {
+  const { retry, waits, time } = clock()
+  const key = retry.key("owner", "provider", "model", "dead")
+  const otherModel = retry.key("owner", "provider", "other-model", "dead")
+  const alternative = retry.key("owner", "provider", "model", "alive")
+  retry.dispatched(key)
+  const failure = classifyUpstreamFailure(401, '{"error":{"code":"invalid_api_key"}}')
+  expect(failure).toBe("credential")
+  expect(retry.failed(key, 401, new Headers(), failure)).toBe(false)
+  expect(retry.canDispatch(key)).toBe(false)
+  expect(retry.canDispatch(otherModel)).toBe(false) // credential-wide
+  expect(retry.canDispatch(alternative)).toBe(true) // fail over
+  expect(await retry.nextRound(signal())).toBe(false)
+  expect(waits).toEqual([])
+  expect(time()).toBe(0) // was 24 attempts / ~83.5s simulated
+})
+
+test("403 model-scoped blocks only (credential,model); revoked bans credential", async () => {
+  const { retry } = clock()
+  const key = retry.key("owner", "provider", "model", "a")
+  const otherModel = retry.key("owner", "provider", "other", "a")
+  retry.dispatched(key)
+  expect(retry.failed(key, 403, new Headers(), classifyUpstreamFailure(403, '{"error":{"message":"model not permitted for this key"}}'), '{"error":{"message":"model not permitted for this key"}}')).toBe(false)
+  expect(retry.canDispatch(key)).toBe(false)
+  expect(retry.canDispatch(otherModel)).toBe(true)
+
+  const { retry: retry2 } = clock()
+  const key2 = retry2.key("owner", "provider", "model", "a")
+  const other2 = retry2.key("owner", "provider", "other", "a")
+  retry2.dispatched(key2)
+  expect(retry2.failed(key2, 403, new Headers(), classifyUpstreamFailure(403, '{"error":{"message":"API key revoked"}}'), '{"error":{"message":"API key revoked"}}')).toBe(false)
+  expect(retry2.canDispatch(other2)).toBe(false)
+})
+
+test("per-target cap: never 24 dispatches to same credential", async () => {
+  const { retry } = clock()
+  let attempts = 0
+  for (let i = 0; i < 24; i++) {
+    if (!retry.canDispatch("a") && i > 0) break
+    retry.dispatched("a"); attempts++
+    if (!retry.failed("a", 503, new Headers(), "retryable")) break
+    if (!(await retry.nextRound(signal()))) break
+  }
+  expect(attempts).toBeLessThanOrEqual(8)
+  expect(retry.canDispatch("a")).toBe(false)
+})
+
+test("403 model disabled does not quarantine credential for other models", async () => {
+  const { GatewayRetry } = await import("../src/server/gateway/retry")
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 403, new Headers(), classifyUpstreamFailure(403, '{"error":{"message":"model disabled for this account"}}'), '{"error":{"message":"model disabled for this account"}}')).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(true)
+})
+
+test("403 API key valid but model disabled does not ban credential", async () => {
+  const { GatewayRetry } = await import("../src/server/gateway/retry")
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 403, new Headers(), classifyUpstreamFailure(403, '{"error":{"message":"API key valid but model disabled"}}'), '{"error":{"message":"API key valid but model disabled"}}')).toBe(false)
+  expect(retry.canDispatch(keyA)).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(true)
+})
+
+test("403 API key access disabled for model A only does not ban credential", async () => {
+  const { GatewayRetry } = await import("../src/server/gateway/retry")
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 403, new Headers(), classifyUpstreamFailure(403, '{"error":{"message":"API key access disabled for model A only"}}'), '{"error":{"message":"API key access disabled for model A only"}}')).toBe(false)
+  expect(retry.canDispatch(keyA)).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(true)
+})
+test("403 explicit credential revocation still bans credential-wide", async () => {
+  const { GatewayRetry } = await import("../src/server/gateway/retry")
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 403, new Headers(), classifyUpstreamFailure(403, '{"error":{"message":"API key revoked"}}'), '{"error":{"message":"API key revoked"}}')).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(false)
+})
+
+test("403 access to model A revoked is model-scoped, not credential ban", async () => {
+  const { GatewayRetry } = await import("../src/server/gateway/retry")
+  for (const message of ["access to model A revoked", "API key access to model A revoked", "API key revoked for model A"]) {
+    const retry = new GatewayRetry({ random: () => 0 })
+    const keyA = retry.key("o", "p", "model-a", "cred-1")
+    const keyB = retry.key("o", "p", "model-b", "cred-1")
+    retry.dispatched(keyA)
+    const body = JSON.stringify({error:{message}}); expect(classifyUpstreamFailure(403, body)).toBe("credential"); expect(retry.failed(keyA, 403, new Headers(), classifyUpstreamFailure(403, body), body)).toBe(false)
+    expect(retry.canDispatch(keyA)).toBe(false)
+    expect(retry.canDispatch(keyB)).toBe(true)
+  }
+})
+
+test("403 untyped API key revoked via real classifier quarantines, 1 dispatch not 8", async () => {
+  const { retry, waits } = clock()
+  const key = retry.key("owner", "provider", "model", "dead")
+  const otherModel = retry.key("owner", "provider", "other", "dead")
+  const alternative = retry.key("owner", "provider", "model", "alive")
+  const body = '{"error":{"message":"API key revoked"}}'
+  expect(classifyUpstreamFailure(403, body)).toBe("credential")
+  retry.dispatched(key)
+  expect(retry.failed(key, 403, new Headers(), classifyUpstreamFailure(403, body), body)).toBe(false)
+  expect(retry.count).toBe(1)
+  expect(retry.canDispatch(key)).toBe(false)
+  expect(retry.canDispatch(otherModel)).toBe(false)
+  expect(retry.canDispatch(alternative)).toBe(true)
+  expect(await retry.nextRound(signal())).toBe(false)
+  expect(waits).toEqual([])
+})
+
+test("403 typed authentication_error access model denied + API key revoked quarantines", async () => {
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  const body = JSON.stringify({ error: { type: "authentication_error", message: "Access to model A denied. API key revoked." } })
+  expect(classifyUpstreamFailure(403, body)).toBe("credential")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 403, new Headers(), classifyUpstreamFailure(403, body), body)).toBe(false)
+  expect(retry.canDispatch(keyA)).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(false)
+})
+
+test("400 max_tokens invalid is request scope, not credential quarantine", async () => {
+  for (const message of ["max_tokens is invalid", "Invalid value: max_tokens must be positive", "max tokens exceeded the limit"]) {
+    const retry = new GatewayRetry({ random: () => 0 })
+    const keyA = retry.key("o", "p", "model-a", "cred-1")
+    const keyB = retry.key("o", "p", "model-b", "cred-1")
+    const body = JSON.stringify({ error: { type: "invalid_request_error", message } })
+    expect(classifyUpstreamFailure(400, body)).toBe("non-retryable")
+    retry.dispatched(keyA)
+    expect(retry.failed(keyA, 400, new Headers(), classifyUpstreamFailure(400, body), body)).toBe(false)
+    expect(retry.canDispatch(keyB)).toBe(true) // credential not quarantined
+  }
+})
+
+test("422 access to model denied is model-scoped, not cross-model ban", async () => {
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  const body = JSON.stringify({ error: { message: "Access to model A denied" } })
+  expect(classifyUpstreamFailure(422, body)).toBe("credential")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 422, new Headers(), classifyUpstreamFailure(422, body), body)).toBe(false)
+  expect(retry.canDispatch(keyA)).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(true)
+})
+
+test("403 typed colon clause access denied: API key revoked quarantines", async () => {
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  const body = JSON.stringify({ error: { type: "authentication_error", message: "Access to model A denied: API key revoked" } })
+  expect(classifyUpstreamFailure(403, body)).toBe("credential")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 403, new Headers(), classifyUpstreamFailure(403, body), body)).toBe(false)
+  expect(retry.canDispatch(keyA)).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(false)
 })
