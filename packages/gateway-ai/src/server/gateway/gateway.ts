@@ -88,6 +88,31 @@ export async function readProbeOutcome(response: Response, options: { maxBytes?:
   const decoder = new TextDecoder()
   let text = "", bytes = 0
   const deadline = Date.now() + timeoutMs
+  // Parse real SSE frames: only a data: payload that is exactly [DONE] or a
+  // JSON terminal/error frame decides. Literal [DONE]/finish_reason inside
+  // model content must not false-positive (Astra P2).
+  const frameOutcome = (frame: string): "verified" | "failed" | undefined => {
+    const data = frame.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trim()).join("\n")
+    if (!data) return undefined
+    if (data === "[DONE]") return "verified"
+    try {
+      const payload = JSON.parse(data) as Record<string, unknown>
+      const type = typeof payload.type === "string" ? payload.type : ""
+      if (type === "response.failed" || type === "error" || payload.error) return "failed"
+      if (type === "response.completed") return "verified"
+      const choices = payload.choices as Array<{ finish_reason?: unknown }> | undefined
+      if (choices?.some(choice => typeof choice.finish_reason === "string" && choice.finish_reason)) return "verified"
+    } catch { /* partial/non-JSON data frame: no verdict */ }
+    return undefined
+  }
+  const scan = (final: boolean): "verified" | "failed" | undefined => {
+    const frames = text.split(/\r?\n\r?\n/)
+    for (const frame of final ? frames : frames.slice(0, -1)) {
+      const outcome = frameOutcome(frame)
+      if (outcome) return outcome
+    }
+    return undefined
+  }
   try {
     while (true) {
       const remaining = deadline - Date.now()
@@ -101,15 +126,20 @@ export async function readProbeOutcome(response: Response, options: { maxBytes?:
       bytes += chunk.value.byteLength
       if (bytes > maxBytes) return { outcome: "inconclusive", text }
       text += decoder.decode(chunk.value, { stream: true })
-      if (/"type"\s*:\s*"(response\.failed|error)"/.test(text) || /"error"\s*:\s*\{/.test(text))
-        return { outcome: "failed", text }
-      if (text.includes("[DONE]") || /"type"\s*:\s*"response\.completed"/.test(text) || /"finish_reason"\s*:\s*"(stop|length|tool_calls)"/.test(text))
-        return { outcome: "verified", text }
-      if (probeFailureMessage(text)) return { outcome: "failed", text }
+      const outcome = scan(false)
+      if (outcome) return { outcome, text }
     }
     text += decoder.decode()
-    if (probeFailureMessage(text) || /"error"\s*:\s*\{/.test(text)) return { outcome: "failed", text }
-    return { outcome: text.trim() ? "verified" : "inconclusive", text }
+    const outcome = scan(true)
+    if (outcome) return { outcome, text }
+    // Non-stream JSON completion (probe asked accept: application/json).
+    try {
+      const payload = JSON.parse(text) as Record<string, unknown>
+      if (payload.error) return { outcome: "failed", text }
+      if (payload.choices || payload.output || payload.id) return { outcome: "verified", text }
+    } catch { /* not JSON */ }
+    // EOF with content but no terminal frame is inconclusive, never verified.
+    return { outcome: "inconclusive", text }
   } finally {
     await reader.cancel().catch(() => undefined)
     reader.releaseLock()
@@ -176,6 +206,7 @@ export async function proxyGatewayRequest(request: Request, path = new URL(reque
   }
   return runWithGatewayAuditIdentity(authenticated.apiKey.id, () => runInWorkspace(authenticated.workspace, () => path.startsWith("/v1/audio/") ? audioRequest(request, path) : proxyGatewayRequestInWorkspace(request, path, authenticated.apiKey)))
     .then(normalizeRoutingFailure)
+    .then(ensureRetryableContract)
     .then(responseWithoutComboHeaders)
 }
 
@@ -238,7 +269,7 @@ export async function normalizeRoutingFailure(response: Response) {
  * resolution, drain and terminal upstream exceptions. Typed classifier on
  * the error body wins over status; combo-terminal means retryable=0. */
 export async function ensureRetryableContract(response: Response): Promise<Response> {
-  if (response.ok || response.headers.has("x-rawroute-retryable")) return response
+  if (response.ok) return response
   const terminal = response.headers.get("x-rawroute-combo-terminal") === "1"
   const contentType = response.headers.get("content-type") || ""
   if (!contentType.includes("json")) {
@@ -247,13 +278,14 @@ export async function ensureRetryableContract(response: Response): Promise<Respo
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
   }
   const body = new Uint8Array(await response.arrayBuffer())
-  const retryable = retryableHeader(response.status, terminal, classifyUpstreamFailure(response.status, body))
+  const existing = response.headers.get("x-rawroute-retryable")
+  const retryable = existing === "0" || existing === "1" ? existing : retryableHeader(response.status, terminal, classifyUpstreamFailure(response.status, body))
   const headers = new Headers(response.headers)
   headers.set("x-rawroute-retryable", retryable)
   headers.delete("content-length")
   try {
     const payload = JSON.parse(new TextDecoder().decode(body)) as { error?: Record<string, unknown> }
-    if (payload && typeof payload === "object" && payload.error && typeof payload.error === "object" && !("retryable" in payload.error)) {
+    if (payload && typeof payload === "object" && payload.error && typeof payload.error === "object" && payload.error.retryable !== (retryable === "1")) {
       payload.error.retryable = retryable === "1"
       return Response.json(payload, { status: response.status, statusText: response.statusText, headers })
     }

@@ -22,3 +22,11 @@ test("empty 200 body inconclusive, json error failed", async () => {
   expect((await readProbeOutcome(new Response(""))).outcome).toBe("inconclusive")
   expect((await readProbeOutcome(Response.json({ error: { message: "no" } }))).outcome).toBe("failed")
 })
+
+test("literal [DONE]/finish_reason in content and EOF without terminal are inconclusive", async () => {
+  const content = 'data: {"choices":[{"delta":{"content":"say [DONE] finish_reason stop"}}]}\n\n'
+  expect((await readProbeOutcome(sse(content))).outcome).toBe("inconclusive")
+  expect((await readProbeOutcome(sse("hello world"))).outcome).toBe("inconclusive")
+  expect((await readProbeOutcome(sse('data: [DONE]\n\n'))).outcome).toBe("verified")
+  expect((await readProbeOutcome(sse('data: {"choices":[{"finish_reason":"stop"}]}\n\n'))).outcome).toBe("verified")
+})

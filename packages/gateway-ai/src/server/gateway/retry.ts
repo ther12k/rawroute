@@ -197,7 +197,7 @@ export class GatewayRetry {
       // model-scoped 403 blocks just this (credential, model) target.
       const text = (typeof body === "string" ? body : body ? new TextDecoder().decode(body) : "").toLowerCase()
       this.block(key)
-      if (/revoked|disabled|suspended|deactivated|account.*(closed|terminated)/.test(text)) {
+      if (/(api[ _-]?key|credential|account|token|key)[^."]{0,40}(revoked|disabled|suspended|deactivated|closed|terminated)|(revoked|deactivated)[^."]{0,40}(api[ _-]?key|credential|account|token|key)/.test(text)) {
         const credential = this.credentialKey(key)
         if (credential) this.blockedCredentials.add(credential)
       }

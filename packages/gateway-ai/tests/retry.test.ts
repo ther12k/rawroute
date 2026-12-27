@@ -297,3 +297,13 @@ test("per-target cap: never 24 dispatches to same credential", async () => {
   expect(attempts).toBeLessThanOrEqual(8)
   expect(retry.canDispatch("a")).toBe(false)
 })
+
+test("403 model disabled does not quarantine credential for other models", async () => {
+  const { GatewayRetry } = await import("../src/server/gateway/retry")
+  const retry = new GatewayRetry({ random: () => 0 })
+  const keyA = retry.key("o", "p", "model-a", "cred-1")
+  const keyB = retry.key("o", "p", "model-b", "cred-1")
+  retry.dispatched(keyA)
+  expect(retry.failed(keyA, 403, new Headers(), "credential", '{"error":{"message":"model disabled for this account"}}')).toBe(false)
+  expect(retry.canDispatch(keyB)).toBe(true)
+})
