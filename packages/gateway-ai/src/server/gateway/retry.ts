@@ -30,7 +30,19 @@ export function classifyUpstreamFailure(status: number, body: Uint8Array | strin
   // 401/403 handled as credential above via body kind) are terminal.
   const fallback = status === 408 || status === 409 || status === 425 || status === 429 || status >= 500
     ? "retryable" : "non-retryable"
-  return providerFailureKind(body) || fallback
+  const typed = providerFailureKind(body)
+  if (typed) return typed
+  // Untyped credential bodies (Astra P2): 403 {"message":"API key revoked"}
+  // has no code/type, so providerFailureKind misses it and the target burned
+  // all 8 per-target dispatches. Bounded text scan, auth-ish statuses only.
+  if (status === 400 || status === 401 || status === 403 || status === 422) {
+    const text = (typeof body === "string" ? body : new TextDecoder().decode(body)).slice(0, 8192).toLowerCase()
+    if (/(api[ _-]?key|credential|token|account)[^."\n]{0,60}(revoked|suspended|deactivated|terminated|disabled|invalid|expired)/.test(text)
+      || /model[^."\n]{0,60}(disabled|not permitted|not enabled|no access|revoked|denied)/.test(text)
+      || /access[^."\n]{0,60}(denied|revoked|disabled)[^."\n]{0,40}model/.test(text)
+      || /access (to|for) (the )?model[^."\n]{0,40}(denied|revoked|disabled)/.test(text)) return "credential"
+  }
+  return fallback
 }
 
 /** Request-local retry and admission pacing. */
@@ -202,13 +214,19 @@ export class GatewayRetry {
       // "API key access disabled for model A only" is model-scoped: scope
       // words (for model / model ... / only) beat the credential noun.
       // Credential-wide ban needs explicit revocation evidence (Astra P2).
-      const modelScoped = /model[^."]{0,40}(disabled|not enabled|not permitted|not available|no access|revoked|suspended|deactivated|terminated)/.test(text)
-        || /(access|revoked|suspended|deactivated|terminated)[^."]{0,40}(to|for) (the )?model/.test(text)
-        || /(disabled|not enabled|no access|not permitted)[^."]{0,40}(for|to) (the )?model/.test(text)
-        || /\bonly\b[^."]{0,20}model|model[^."]{0,20}\bonly\b/.test(text)
-      const explicitRevocation = /(api[ _-]?key|credential|account|token|key)[^."]{0,40}(revoked|suspended|deactivated|closed|terminated)|(revoked|deactivated|suspended|terminated)[^."]{0,40}(api[ _-]?key|credential|account|token|key)/.test(text)
-        || (!modelScoped && /(api[ _-]?key|credential|account|token|key)[^."]{0,40}disabled/.test(text))
-      if (!modelScoped && explicitRevocation) {
+      // Clause-level scope (Astra P2): typed authentication_error with
+      // "access to model A denied. API key revoked." must quarantine — the
+      // model-scoped clause must not shield a separate unqualified
+      // credential-revocation clause. Single-clause "API key revoked for
+      // model A" stays model-scoped.
+      const modelScopedClause = (clause: string) => /model[^."]{0,40}(disabled|not enabled|not permitted|not available|no access|revoked|suspended|deactivated|terminated|denied)/.test(clause)
+        || /(access|revoked|suspended|deactivated|terminated|denied)[^."]{0,40}(to|for) (the )?model/.test(clause)
+        || /(disabled|not enabled|no access|not permitted|denied)[^."]{0,40}(for|to) (the )?model/.test(clause)
+        || /\bonly\b[^."]{0,20}model|model[^."]{0,20}\bonly\b/.test(clause)
+      const explicitClause = (clause: string) => /(api[ _-]?key|credential|account|token|key)[^."]{0,40}(revoked|suspended|deactivated|closed|terminated)|(revoked|deactivated|suspended|terminated)[^."]{0,40}(api[ _-]?key|credential|account|token|key)/.test(clause)
+        || (!modelScopedClause(clause) && /(api[ _-]?key|credential|account|token|key)[^."]{0,40}disabled/.test(clause))
+      const clauses = text.split(/[.;\n]/)
+      if (clauses.some(clause => explicitClause(clause) && !modelScopedClause(clause))) {
         const credential = this.credentialKey(key)
         if (credential) this.blockedCredentials.add(credential)
       }

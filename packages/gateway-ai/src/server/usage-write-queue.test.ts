@@ -118,3 +118,24 @@ test("129 enqueue at maxQueue 64: pending exactly 64, 65th waits (discriminative
   expect(await Promise.all(all)).toEqual(Array.from({ length: 129 }, (_, i) => i))
   expect(batches.map(b => b.length)).toEqual([64, 64, 1])
 })
+
+test("same queue: 64 rejection then 129 enqueue exact capacity (Astra P3 combined)", async () => {
+  let fail = true
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const batches: number[][] = []
+  const queue = new MicroBatchQueue<number, number>(async (items) => {
+    if (fail) throw new Error("commit failed")
+    batches.push(items); await gate; return items
+  }, { maxBatch: 64, maxQueue: 64, flushDelayMs: 60_000 })
+  const rejected = await Promise.allSettled(Array.from({ length: 64 }, (_, i) => queue.enqueue(i)))
+  expect(rejected.every(r => r.status === "rejected")).toBe(true)
+  fail = false
+  const all = Array.from({ length: 129 }, (_, i) => queue.enqueue(i))
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect(batches.map(b => b.length)).toEqual([64])
+  expect(queue.size).toBe(64)
+  release()
+  expect(await Promise.all(all)).toEqual(Array.from({ length: 129 }, (_, i) => i))
+  expect(batches.map(b => b.length)).toEqual([64, 64, 1])
+})
