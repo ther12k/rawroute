@@ -182,7 +182,10 @@ export class IncompleteBridgeCatalog extends Error {}
 
 export function createModelsDevCatalogClient(args?: { ttlMs?: number; fetchFn?: FetchLike; bridgeUrl?: string; socket?: string }) {
   const ttlMs = args?.ttlMs ?? MODELS_DEV_TTL_MS
-  const fetchFn = args?.fetchFn ?? fetch
+  // Late binding: resolve globalThis.fetch at call time so tests (and any
+  // runtime fetch replacement) are honored instead of capturing the fetch
+  // that existed when this client/singleton was created at module load.
+  const fetchFn: FetchLike = args?.fetchFn ?? ((...a) => fetch(...a))
   type CatalogState = ReturnType<typeof indexCatalog> & { missing: Set<string>; expiresAt: number }
   let cachedCatalog: CatalogState | undefined
   let pendingLoad: Promise<CatalogState> | undefined
