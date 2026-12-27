@@ -1,4 +1,4 @@
-import { providerFailureKind } from "@zenmux/rosetta-ai/rawroute"
+import { confirmedLimitError, providerFailureKind, routingErrorCode, routingErrorMessage } from "@zenmux/rosetta-ai/rawroute"
 
 const MAX_DISPATCHES = 24
 // Never burn all 24 dispatches on one credential/target (P1: invalid key
@@ -75,11 +75,24 @@ export function classifyUpstreamFailure(status: number, body: Uint8Array | strin
   if (status < 400 || status > 599) return "non-retryable"
   const fallback = status === 408 || status === 409 || status === 425 || status === 429 || status >= 500
     ? "retryable" : "non-retryable"
+  // Typed quota / rate-limit wins over request-invalid wording in the same
+  // body (Astra 89): 429 requests-per-minute stays retryable and
+  // quota_exceeded (400 or 429) stays quota so an alternate credential is
+  // tried, even when the message also says the request was invalid.
+  const typed = providerFailureKind(body)
+  if (typed === "quota") return "quota"
+  const text = (typeof body === "string" ? body : new TextDecoder().decode(body)).slice(0, 8192)
+  let payload: unknown
+  try { payload = JSON.parse(text) } catch { payload = undefined }
+  const code = payload === undefined ? undefined : routingErrorCode(payload)
+  const message = payload === undefined ? text.toLowerCase() : routingErrorMessage(payload).toLowerCase()
+  if (confirmedLimitError(code, message)) {
+    return /quota|usage_limit|insufficient/.test(code || "") || /quota exceeded|insufficient quota/.test(message) ? "quota" : "retryable"
+  }
   const scope = failureScope(body)
   // Request-parameter invalid (400 max_tokens) is never a credential failure,
   // even if a typed code or the word "token" appears in the body.
   if (scope === "request") return "non-retryable"
-  const typed = providerFailureKind(body)
   if (typed) return typed
   // Untyped credential/model bodies: 403 {"message":"API key revoked"} has no
   // code/type, so providerFailureKind misses it. Same scope decision as the
