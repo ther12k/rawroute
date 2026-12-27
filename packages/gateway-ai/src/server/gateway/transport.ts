@@ -27,6 +27,24 @@ const hopByHopHeaders = new Set([
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
   "transfer-encoding", "upgrade", "host", "content-length", "expect", "content-encoding",
 ])
+// Header isolation (P1): client session/identity headers must never reach
+// providers; provider cookie/auth-challenge/CORS headers must never reach
+// clients. Provider-configured headers are merged after client sanitization,
+// so a legit provider Cookie still works.
+const clientBlockedHeaders = new Set([
+  "cookie", "forwarded", "x-real-ip", "origin", "referer",
+])
+const responseBlockedHeaders = new Set([
+  "set-cookie", "www-authenticate",
+])
+function connectionNamedHeaders(source: Headers) {
+  const named = new Set<string>()
+  for (const token of (source.get("connection") || "").split(",")) {
+    const name = token.trim().toLowerCase()
+    if (name) named.add(name)
+  }
+  return named
+}
 const DEFAULT_ANTHROPIC_API_VERSION = "2023-06-01"
 
 const CODEX_REPLAY_CACHE_LIMIT = 256
@@ -228,8 +246,12 @@ function rememberCodexItem(capture: CodexReplayCapture, itemId: string) {
 
 export function responseHeaders(source: Headers) {
   const headers = new Headers()
+  const connectionNamed = connectionNamedHeaders(source)
   for (const [name, value] of source.entries()) {
-    if (!hopByHopHeaders.has(name.toLowerCase())) headers.set(name, value)
+    const lower = name.toLowerCase()
+    if (hopByHopHeaders.has(lower) || responseBlockedHeaders.has(lower)) continue
+    if (connectionNamed.has(lower) || lower.startsWith("access-control-")) continue
+    headers.set(name, value)
   }
   return headers
 }
@@ -318,11 +340,14 @@ function endpointUrl(baseUrl: string, protocol: Protocol, search: string) {
   return url.toString()
 }
 
-function upstreamHeaders(request: Request, providerHeaders: Record<string, string>, credential: ProviderApiKey | undefined, authType: "bearer" | "x-api-key" | "none", protocol: Protocol) {
+export function upstreamHeaders(request: Request, providerHeaders: Record<string, string>, credential: ProviderApiKey | undefined, authType: "bearer" | "x-api-key" | "none", protocol: Protocol) {
   const headers = new Headers()
+  const connectionNamed = connectionNamedHeaders(request.headers)
   for (const [name, value] of request.headers.entries()) {
     const lower = name.toLowerCase()
-    if (hopByHopHeaders.has(lower) || lower === "authorization" || lower === "x-api-key" || lower.startsWith("x-rawroute-combo-")) continue
+    if (hopByHopHeaders.has(lower) || clientBlockedHeaders.has(lower) || connectionNamed.has(lower)) continue
+    if (lower.startsWith("x-forwarded-")) continue
+    if (lower === "authorization" || lower === "x-api-key" || lower.startsWith("x-rawroute-combo-")) continue
     if (lower === "x-rawroute-retry-deadline" || lower === "x-rawroute-no-dispatch" || lower === "x-rawroute-retryable") continue
     headers.set(name, value)
   }
