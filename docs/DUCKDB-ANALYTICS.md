@@ -64,3 +64,24 @@ export on a replica/snapshot file if D2 fails on the gateway box.
 2. Partition storage: local disk vs S3/gateway-storage.
 3. Event-level export (raw usage events) vs buckets-only v1 (recommend
    buckets-only; events only if percentile reporting needs them).
+
+## Write-side group-commit + exporter watermark (slice, Astra 88 HOLD follow-up)
+
+- Usage events now group-commit: concurrent `recordUsageEvent` calls share
+  one SQLite transaction/fsync via a bounded micro-batch queue (batch 64,
+  queue 1024 with backpressure, 2ms flush delay; env-tunable
+  `RAWROUTE_USAGE_WRITE_*`). Each caller still awaits its own commit, so
+  billing durability is unchanged; duplicate ids resolve not-inserted
+  without failing the batch.
+- Fixture bench (`scripts/analytics/bench-write-coalescing.ts`, Bun 1.5
+  laptop, synchronous=FULL): per-request tx 1,709 writes/s, p99/write
+  2.377ms -> group-commit-64 64,474 writes/s, p99/write 0.019ms.
+  Exporter fixture: 720 bucket rows / 30 partitions in 90.9ms; group-commit
+  batch p99 1.737ms idle vs 1.458ms after export. Fixture only — full
+  gateway D2 p99 under load is still owed before claiming the <=10% gate.
+- Exporter watermark is crash-safe: whole-day partitions re-exported for
+  watermark day minus overlap (default 2 days) so mutable bucket upserts
+  are corrected; partition+sha256 fsync+rename, re-read validation, then
+  watermark commits last atomically. Crash before watermark = replay
+  converges byte-identical. Corrections older than the overlap window
+  need explicit `--since` backfill.

@@ -1,0 +1,52 @@
+import { expect, test } from "bun:test"
+import { MicroBatchQueue } from "./usage-write-queue"
+
+test("coalesces concurrent writes into one batch, resolves after handler", async () => {
+  const batches: number[][] = []
+  const queue = new MicroBatchQueue<number, number>(async (items) => {
+    batches.push(items)
+    return items.map((item) => item * 2)
+  }, { maxBatch: 64, maxQueue: 1024, flushDelayMs: 5 })
+  const results = await Promise.all([1, 2, 3, 4].map((item) => queue.enqueue(item)))
+  expect(results).toEqual([2, 4, 6, 8])
+  expect(batches).toEqual([[1, 2, 3, 4]])
+})
+
+test("full batch flushes immediately without waiting for delay", async () => {
+  const batches: number[][] = []
+  const queue = new MicroBatchQueue<number, number>(async (items) => {
+    batches.push(items)
+    return items
+  }, { maxBatch: 2, maxQueue: 1024, flushDelayMs: 60_000 })
+  await Promise.all([queue.enqueue(1), queue.enqueue(2)])
+  expect(batches).toEqual([[1, 2]])
+})
+
+test("handler failure rejects every waiter in the batch, queue keeps working", async () => {
+  let fail = true
+  const queue = new MicroBatchQueue<number, number>(async (items) => {
+    if (fail) throw new Error("commit failed")
+    return items
+  }, { maxBatch: 64, maxQueue: 1024, flushDelayMs: 1 })
+  await expect(queue.enqueue(1)).rejects.toThrow("commit failed")
+  fail = false
+  expect(await queue.enqueue(2)).toBe(2)
+})
+
+test("backpressure: enqueue waits at capacity instead of growing unbounded", async () => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const queue = new MicroBatchQueue<number, number>(async (items) => {
+    await gate
+    return items
+  }, { maxBatch: 1, maxQueue: 2, flushDelayMs: 1 })
+  const first = queue.enqueue(1)
+  const second = queue.enqueue(2)
+  let thirdQueued = false
+  const third = queue.enqueue(3).then((value) => { thirdQueued = true; return value })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(queue.size).toBeLessThanOrEqual(2)
+  expect(thirdQueued).toBe(false)
+  release()
+  expect(await Promise.all([first, second, third])).toEqual([1, 2, 3])
+})
