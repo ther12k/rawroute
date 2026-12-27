@@ -50,6 +50,7 @@ test("catalog includes an alias that points at an enabled model", () => {
       created: 1767225600,
       owned_by: "p",
       protocol: "openai-chat",
+      context_limit: null,
     },
     {
       id: "my-cool-model",
@@ -57,8 +58,15 @@ test("catalog includes an alias that points at an enabled model", () => {
       created: 1767225600,
       owned_by: "p",
       protocol: "openai-chat",
+      context_limit: null,
     },
   ])
+})
+
+test("catalog advertises only the known reasoning effort, not all seven", () => {
+  const proven = { ...model, requestDefaults: { reasoning: { mode: "override" as const, effort: "high" } } }
+  expect(catalogModels([provider], [proven])[0]?.reasoning_efforts).toEqual(["high"])
+  expect(catalogModels([provider], [model])[0]?.reasoning_efforts).toBeUndefined()
 })
 
 test("catalog excludes aliases whose target model is disabled, missing, or whose provider is disabled", () => {

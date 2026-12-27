@@ -1,4 +1,4 @@
-import { audioModels, builtInCodexModels, modelUnavailable } from "../../contracts/catalog"
+import { audioModels, builtInCodexModels, knownReasoningEfforts, modelUnavailable } from "../../contracts/catalog"
 import type { Model, ModelAlias, ModelCombo, Provider, ProviderApiKey, SharedModelView } from "../../contracts/domain"
 import { realtimeCatalog } from "../codex/realtime-access"
 import { imageCatalog } from "./images"
@@ -13,10 +13,17 @@ export function gatewayModelListing(providers: Provider[], models: Model[], alia
   const codex = providers.find(provider => provider.prefix === "codex")
   const images = imageCatalog(providers, models, accounts)
   const liveModels: Model[] = []
-  const data: Array<{ id: string; object: "model"; created: number; owned_by: string; protocol: string }> = []
-  function append(id: string, createdAt: string, provider?: Provider) {
+  const data: Array<{ id: string; object: "model"; created: number; owned_by: string; protocol: string; reasoning_efforts?: string[]; context_limit?: number | null }> = []
+  function protocolOf(model: Model | undefined, provider?: Provider) {
+    // Match inference (model-resolution): override wins except codex provider.
+    return (provider?.prefix === "codex" ? provider.protocol : model?.protocolOverride ?? provider?.protocol) || "openai-chat"
+  }
+  function append(id: string, createdAt: string, provider?: Provider, protocol?: string, model?: Model) {
     if (liveIds.has(id) || images.some(image => image.id === id)) return
-    data.push({ id, object: "model", created: Math.floor(Date.parse(createdAt) / 1000), owned_by: provider?.prefix || "rawroute", protocol: provider?.protocol || "openai-chat" })
+    // Only advertise reasoning when operator-configured defaults prove the
+    // model accepts it; audio/realtime/image never get reasoning_efforts.
+    const proven = model ? knownReasoningEfforts(model) : undefined
+    data.push({ id, object: "model", created: Math.floor(Date.parse(createdAt) / 1000), owned_by: provider?.prefix || "rawroute", protocol: protocol || provider?.protocol || "openai-chat", ...(proven ? { reasoning_efforts: proven } : {}), context_limit: null })
   }
 
   // Only index referenced names. Both document and gateway IDs resolve last-wins,
@@ -36,7 +43,7 @@ export function gatewayModelListing(providers: Provider[], models: Model[], alia
     }
     if (codex && liveIds.has(id)) liveModels.push(model)
     const provider = providersById.get(model.providerId)
-    if (available(model, provider)) append(id, model.createdAt, provider)
+    if (available(model, provider)) append(id, model.createdAt, provider, protocolOf(model, provider), model)
   }
   const activeShares = new Map(shares.map(share => [share.id, share.status === "active"]))
   const availableAliases = new Set<string>()
@@ -44,17 +51,25 @@ export function gatewayModelListing(providers: Provider[], models: Model[], alia
     const target = targets.get(alias.targetModelId)
     if (alias.sharedModelId ? activeShares.get(alias.sharedModelId) : available(target)) {
       availableAliases.add(alias.alias)
-      append(alias.alias, alias.createdAt, target && providersById.get(target.providerId))
+      append(alias.alias, alias.createdAt, target && providersById.get(target.providerId), protocolOf(target, target && providersById.get(target.providerId)), target)
     }
   }
   for (const combo of combos) {
-    if (combo.members.some(member => member.sharedModelId ? activeShares.get(member.sharedModelId) :
-      availableAliases.has(member.modelId) || available(targets.get(member.modelId)))) append(combo.combo, combo.createdAt)
+    const firstAvailable = combo.members.find(member => member.sharedModelId ? activeShares.get(member.sharedModelId) :
+      availableAliases.has(member.modelId) || available(targets.get(member.modelId)))
+    if (!firstAvailable) continue
+    // First enabled/available member decides; shared members have no local protocol.
+    const aliasTarget = aliases.find(alias => alias.alias === firstAvailable.modelId && !alias.sharedModelId)
+    const memberModel = firstAvailable.sharedModelId ? undefined : targets.get(firstAvailable.modelId)
+      || (aliasTarget ? targets.get(aliasTarget.targetModelId) : undefined)
+      || models.find(model => (model.gatewayModelId || model.id) === firstAvailable.modelId && available(model))
+    append(combo.combo, combo.createdAt, undefined,
+      memberModel ? protocolOf(memberModel, providersById.get(memberModel.providerId)) : "openai-chat", memberModel)
   }
   if (codex && codex.enabled && codex.enabledApiKeyCount > 0 && accounts.length) {
     const created = Math.floor(Date.parse(codex.createdAt) / 1000)
     for (const row of realtimeCatalog(codex, liveModels, accounts)) {
-      if (row.status !== "unavailable") data.push({ id: row.id, object: "model", created, owned_by: "codex", protocol: audioUpstreams.has(row.model) ? "openai-audio" : "openai-realtime" })
+      if (row.status !== "unavailable") data.push({ id: row.id, object: "model", created, owned_by: "codex", protocol: audioUpstreams.has(row.model) ? "openai-audio" : "openai-realtime", context_limit: null })
     }
   }
   data.push(...images)

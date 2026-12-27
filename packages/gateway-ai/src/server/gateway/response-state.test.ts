@@ -176,8 +176,6 @@ test("incomplete, malformed, and unclosed tool SSE streams never become replayab
     "data: {invalid}\n\n" + completed,
     nativeEvent("response.output_item.added", { item: toolCall }) + completed,
     completed.trimEnd(),
-    completed + nativeEvent("error", { message: "connection failed" }),
-    completed + nativeEvent("response.in_progress", { response: terminal }),
   ]) {
     let dispatched = 0
     globalThis.fetch = Object.assign(async () => { dispatched++; return sse(created + tail) }, { preconnect: originalFetch.preconnect })
@@ -312,4 +310,39 @@ test("expiration and route scope fail before replay, absent store preserves nati
   const expired = cache.resolve({ previous_response_id: id }, scope)
   expect(expired).toBeInstanceOf(Response)
   expect((expired as Response).status).toBe(404)
+})
+
+test("terminal event is committed and delivered before upstream close", async () => {
+  const { name } = await setup("openai-responses")
+  let upstreamController!: ReadableStreamDefaultController<Uint8Array>
+  let dispatched = 0
+  globalThis.fetch = (async () => {
+    dispatched++
+    if (dispatched > 1) return textResponse()
+    return new Response(new ReadableStream<Uint8Array>({ start(c) {
+      upstreamController = c
+      c.enqueue(encoder.encode(
+        nativeEvent("response.created", { response: { ...terminal, status: "in_progress", output: [] } }) +
+        nativeEvent("response.completed", { response: terminal })))
+      // Upstream deliberately stays open: terminal must not be held.
+    } }), { headers: { "content-type": "text/event-stream" } })
+  }) as unknown as typeof fetch
+  const stream = await send({ model: name, input: [inputItem], store: true, stream: true })
+  const reader = stream.body!.getReader()
+  const decoder = new TextDecoder()
+  let text = ""
+  while (!text.includes("response.completed")) {
+    const next = await reader.read()
+    if (next.done) break
+    text += decoder.decode(next.value, { stream: true })
+  }
+  const events = parseEvents(text)
+  const completed = events.find(event => event.type === "response.completed")
+  expect(completed.response.store).toBe(true)
+  // Replay works while the first upstream stream is still open.
+  const next = await send({ model: name, input: [toolResult], previous_response_id: completed.response.id, store: false })
+  expect(next.status).toBe(200)
+  upstreamController.enqueue(encoder.encode("data: [DONE]\n\n"))
+  upstreamController.close()
+  await reader.cancel().catch(() => undefined)
 })
