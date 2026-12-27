@@ -202,7 +202,8 @@ export class GatewayRetry {
       // "API key access disabled for model A only" is model-scoped: scope
       // words (for model / model ... / only) beat the credential noun.
       // Credential-wide ban needs explicit revocation evidence (Astra P2).
-      const modelScoped = /model[^."]{0,40}(disabled|not enabled|not permitted|not available|no access)/.test(text)
+      const modelScoped = /model[^."]{0,40}(disabled|not enabled|not permitted|not available|no access|revoked|suspended|deactivated|terminated)/.test(text)
+        || /(access|revoked|suspended|deactivated|terminated)[^."]{0,40}(to|for) (the )?model/.test(text)
         || /(disabled|not enabled|no access|not permitted)[^."]{0,40}(for|to) (the )?model/.test(text)
         || /\bonly\b[^."]{0,20}model|model[^."]{0,20}\bonly\b/.test(text)
       const explicitRevocation = /(api[ _-]?key|credential|account|token|key)[^."]{0,40}(revoked|suspended|deactivated|closed|terminated)|(revoked|deactivated|suspended|terminated)[^."]{0,40}(api[ _-]?key|credential|account|token|key)/.test(text)

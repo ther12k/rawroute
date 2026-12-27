@@ -338,3 +338,16 @@ test("403 explicit credential revocation still bans credential-wide", async () =
   expect(retry.failed(keyA, 403, new Headers(), "credential", '{"error":{"message":"API key revoked"}}')).toBe(false)
   expect(retry.canDispatch(keyB)).toBe(false)
 })
+
+test("403 access to model A revoked is model-scoped, not credential ban", async () => {
+  const { GatewayRetry } = await import("../src/server/gateway/retry")
+  for (const message of ["access to model A revoked", "API key access to model A revoked", "API key revoked for model A"]) {
+    const retry = new GatewayRetry({ random: () => 0 })
+    const keyA = retry.key("o", "p", "model-a", "cred-1")
+    const keyB = retry.key("o", "p", "model-b", "cred-1")
+    retry.dispatched(keyA)
+    expect(retry.failed(keyA, 403, new Headers(), "credential", JSON.stringify({error:{message}}))).toBe(false)
+    expect(retry.canDispatch(keyA)).toBe(false)
+    expect(retry.canDispatch(keyB)).toBe(true)
+  }
+})

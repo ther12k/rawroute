@@ -92,6 +92,10 @@ export async function readProbeOutcome(response: Response, options: { maxBytes?:
   // JSON terminal/error frame decides. Literal [DONE]/finish_reason inside
   // model content must not false-positive (Astra P2).
   const frameOutcome = (frame: string): "verified" | "failed" | undefined => {
+    // SSE event name is authoritative: event: error / response.failed with a
+    // success-looking data payload must never verify (Astra P2).
+    const eventName = frame.split(/\r?\n/).find(line => line.startsWith("event:"))?.slice(6).trim().toLowerCase()
+    if (eventName && ["error", "response.failed", "response.incomplete", "response.cancelled", "response.canceled"].includes(eventName)) return "failed"
     const data = frame.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trim()).join("\n")
     if (!data) return undefined
     if (data === "[DONE]") return "verified"

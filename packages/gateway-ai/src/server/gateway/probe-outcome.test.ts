@@ -47,3 +47,10 @@ test("response.incomplete then [DONE] is failed, not verified", async () => {
   const r = await readProbeOutcome(sse('data: {"type":"response.incomplete","response":{"status":"incomplete"}}\n\ndata: [DONE]\n\n'))
   expect(r.outcome).toBe("failed")
 })
+
+test("SSE event name error/response.failed beats success data payload", async () => {
+  const stop = 'data: {"choices":[{"finish_reason":"stop"}]}\n\n'
+  expect((await readProbeOutcome(sse("event: error\n"+stop))).outcome).toBe("failed")
+  expect((await readProbeOutcome(sse("event: response.failed\n"+'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'))).outcome).toBe("failed")
+  expect((await readProbeOutcome(sse("event: response.completed\n"+'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'))).outcome).toBe("verified")
+})

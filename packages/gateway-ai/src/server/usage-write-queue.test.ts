@@ -101,3 +101,20 @@ test("commit failure releases reservation exactly once (64 rejected, capacity in
   expect(await Promise.all(admitted)).toEqual(Array.from({ length: 64 }, (_, i) => i))
   expect(await extra).toBe(999)
 })
+
+test("129 enqueue at maxQueue 64: pending exactly 64, 65th waits (discriminative)", async () => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const batches: number[][] = []
+  const queue = new MicroBatchQueue<number, number>(async (items) => { batches.push(items); await gate; return items },
+    { maxBatch: 64, maxQueue: 64, flushDelayMs: 60_000 })
+  const all = Array.from({ length: 129 }, (_, i) => queue.enqueue(i))
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  // 64 in-flight (spliced into handler) + exactly 64 pending + 1 waiter.
+  // <=64 would also pass a double-count bug admitting only 32; exact pins it.
+  expect(batches.map(b => b.length)).toEqual([64])
+  expect(queue.size).toBe(64)
+  release()
+  expect(await Promise.all(all)).toEqual(Array.from({ length: 129 }, (_, i) => i))
+  expect(batches.map(b => b.length)).toEqual([64, 64, 1])
+})
