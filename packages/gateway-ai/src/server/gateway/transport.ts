@@ -17,7 +17,7 @@ import { codexCacheSession, sessionPromptCacheScope } from "./prompt-cache"
 import { collectStreamUsage } from "./stream-usage"
 import { currentWorkspaceId } from "@rawroute/platform/server/workspace-context"
 import { providerCredentialScheduler, type ProviderCredentialAdmission, type ProviderCredentialScheduler } from "./provider-credential-scheduler"
-import { classifyUpstreamFailure, GatewayRetry } from "./retry"
+import { classifyUpstreamFailure, GatewayRetry, type UpstreamFailureClass } from "./retry"
 import { gatewayDrainSignal } from "./admission"
 import { upstreamFailure } from "../upstream-failure"
 import { recordLog } from "../logging"
@@ -272,8 +272,12 @@ function providerResponseHeaders(source: Headers) {
 // to guess from the status code alone. Terminal failures (continuation
 // gone, ambiguous outcome, conversion) are retryable=0; transient capacity
 // failures are retryable=1; Retry-After is only sent when actually known.
-function retryableHeader(status: number, terminal = false) {
-  return !terminal && (status === 429 || status >= 500) ? "1" : "0"
+export function retryableHeader(status: number, terminal = false, failureClass?: UpstreamFailureClass) {
+  if (terminal) return "0"
+  // Typed outcome wins over status: 408 opaque is retryable, a 5xx whose
+  // body classifies non-retryable/credential is not blindly retryable.
+  if (failureClass) return failureClass === "retryable" || failureClass === "quota" ? "1" : "0"
+  return status === 408 || status === 409 || status === 425 || status === 429 || status >= 500 ? "1" : "0"
 }
 
 function localProviderError(status: number, code: string, message: string, options: { retryAfterSeconds?: number; terminal?: boolean } = {}) {
@@ -560,7 +564,7 @@ function responseFromProviderFailure(failure: ProviderFailure, clientProtocol: P
   const responseHeadersForFailure = responseHeaders(failure.headers)
   if (classifyUpstreamFailure(failure.status, failure.body) === "quota") responseHeadersForFailure.set("x-rawroute-quota-failure", "1")
   if (terminal) responseHeadersForFailure.set("x-rawroute-combo-terminal", "1")
-  responseHeadersForFailure.set("x-rawroute-retryable", retryableHeader(failure.status, terminal))
+  responseHeadersForFailure.set("x-rawroute-retryable", retryableHeader(failure.status, terminal, classifyUpstreamFailure(failure.status, failure.body)))
   if (clientProtocol === upstreamProtocol) {
     return { usage, response: new Response(bodyView(failure.body), { status: failure.status, statusText: failure.statusText, headers: responseHeadersForFailure }) }
   }

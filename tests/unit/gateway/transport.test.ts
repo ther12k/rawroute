@@ -5,7 +5,7 @@ import { closeLocalDatabase } from "@rawroute/platform/server/database"
 import { runInWorkspace } from "@rawroute/platform/server/workspace-context"
 import type { Protocol } from "../../../packages/gateway-ai/src/contracts/domain"
 import { _resetMemoryBackend, listProviderApiKeys, upsertProvider, upsertProviderApiKey } from "../../../packages/gateway-ai/src/server/store"
-import { prepareProviderRequest, proxyToProvider as executeProviderRequest, responseHeaders, upstreamHeaders } from "../../../packages/gateway-ai/src/server/gateway/transport"
+import { prepareProviderRequest, proxyToProvider as executeProviderRequest, responseHeaders, retryableHeader, upstreamHeaders } from "../../../packages/gateway-ai/src/server/gateway/transport"
 import type { ResolvedGatewayModel } from "../../../packages/gateway-ai/src/server/gateway/model-resolution"
 
 const protocols: Protocol[] = ["openai-chat", "openai-responses", "anthropic-messages"]
@@ -627,4 +627,14 @@ test("header isolation: client cookie/identity never reaches provider, provider 
     expect(response.has(name)).toBe(false)
   expect(response.get("x-upstream")).toBe("kept")
   expect(response.get("retry-after")).toBe("7")
+})
+
+test("retryable marker derives from typed failure class, not status alone", () => {
+  expect(retryableHeader(408, false, "retryable")).toBe("1") // opaque 408
+  expect(retryableHeader(408)).toBe("1")
+  expect(retryableHeader(500, false, "non-retryable")).toBe("0")
+  expect(retryableHeader(503, false, "credential")).toBe("0")
+  expect(retryableHeader(429, false, "quota")).toBe("1")
+  expect(retryableHeader(503, true, "retryable")).toBe("0") // terminal wins
+  expect(retryableHeader(404)).toBe("0")
 })
