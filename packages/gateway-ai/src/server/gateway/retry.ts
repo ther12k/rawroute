@@ -26,7 +26,10 @@ export function classifyUpstreamFailure(status: number, body: Uint8Array | strin
   if (status === 402) return "quota"
   if (status < 400 || status > 599) return "non-retryable"
 
-  const fallback = status === 400 || status === 422 ? "non-retryable" : "retryable"
+  // Only transient statuses retry by default; other 4xx (404 route/model,
+  // 401/403 handled as credential above via body kind) are terminal.
+  const fallback = status === 408 || status === 409 || status === 425 || status === 429 || status >= 500
+    ? "retryable" : "non-retryable"
   return providerFailureKind(body) || fallback
 }
 
