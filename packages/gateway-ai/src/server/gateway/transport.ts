@@ -14,7 +14,7 @@ import { withProviderCredentialRoutingSnapshot } from "../store"
 import type { UsageMetrics } from "../usage-metrics"
 import type { ResolvedGatewayModel } from "./model-resolution"
 import { codexCacheSession, sessionPromptCacheScope } from "./prompt-cache"
-import { collectStreamUsage } from "./stream-usage"
+import { tapStreamUsage } from "./stream-usage"
 import { currentWorkspaceId } from "@rawroute/platform/server/workspace-context"
 import { providerCredentialScheduler, type ProviderCredentialAdmission, type ProviderCredentialScheduler } from "./provider-credential-scheduler"
 import { classifyUpstreamFailure, GatewayRetry, type UpstreamFailureClass } from "./retry"
@@ -546,7 +546,7 @@ async function makeCodexUpstreamResponse(request: Request, resolved: ResolvedGat
 export interface GatewayUpstreamResponse {
   response: Response
   usage?: UsageMetrics
-  streamUsage?: ReturnType<typeof collectStreamUsage>
+  streamUsage?: ReturnType<typeof tapStreamUsage>["usage"]
   probe?: { key: string; memberKeys: string[]; isAdmissible?: () => boolean }
 }
 
@@ -736,9 +736,9 @@ async function proxyToCodexProvider(request: Request, resolved: ResolvedGatewayM
     const isEventStream = mediaType === "text/event-stream" || inferredStream
     if (isEventStream && response.body) {
       const codexCapture = codexResponseCaptures.get(response)
-      const [clientBody, accountingBody] = response.body.tee()
-      const streamUsage = collectStreamUsage(accountingBody, serviceTierProfile(upstream.protocol), converted.chatChoiceCount)
-      const observedBody = codexCapture ? observeCodexResponseIds(clientBody, abort, codexCapture) : clientBody
+      const tapped = tapStreamUsage(response.body, serviceTierProfile(upstream.protocol), converted.chatChoiceCount, abort)
+      const streamUsage = tapped.usage
+      const observedBody = codexCapture ? observeCodexResponseIds(tapped.body, abort, codexCapture) : tapped.body
       const outputBody = providerStreamBody(observedBody, converted, clientProtocol, abort)
       const headers = providerResponseHeaders(response.headers)
       if (converted.converter || inferredStream) headers.set("content-type", "text/event-stream; charset=utf-8")
@@ -1005,9 +1005,9 @@ async function proxyToOrdinaryProvider(request: Request, resolved: ResolvedGatew
           ? createProviderResponseReferenceObserver(namespace!, referenceCredential)
           : undefined
         const lifetimeBody = providerBodyLifetime(response.body, signal, abort, lease, observer)
-        const [clientBody, accountingBody] = lifetimeBody.tee()
-        const streamUsage = collectStreamUsage(accountingBody, serviceTierProfile(upstream.protocol), prepared.chatChoiceCount)
-        const outputBody = providerStreamBody(namespaces ? namespaces.stream(clientBody) : clientBody, prepared, clientProtocol, abort)
+        const tapped = tapStreamUsage(lifetimeBody, serviceTierProfile(upstream.protocol), prepared.chatChoiceCount, abort)
+        const streamUsage = tapped.usage
+        const outputBody = providerStreamBody(namespaces ? namespaces.stream(tapped.body) : tapped.body, prepared, clientProtocol, abort)
         const headers = providerResponseHeaders(response.headers)
         if (namespaces) headers.delete("etag")
         if (prepared.converter) headers.set("content-type", "text/event-stream; charset=utf-8")
