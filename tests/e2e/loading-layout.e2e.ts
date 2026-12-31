@@ -227,17 +227,29 @@ for (const route of ["endpoint", "providers", "aliases", "budgets", "providers/c
     await page.setViewportSize({ width: 390, height: 1000 })
     await authenticate(page)
     const endpoint = route === "aliases" ? "combos" : route === "endpoint" ? "endpoint-key" : route
+    const session = route === "providers/codex" ? await hold(page, "**/api/auth/session") : undefined
     const data = await hold(page, `**/api/admin/${endpoint}`)
     await page.goto(({ endpoint: "/dashboard/ai/endpoint", providers: "/dashboard/ai/providers", aliases: "/dashboard/ai/routing", budgets: "/dashboard/ai/budgets", "providers/codex": "/dashboard/ai/codex-providers" } as Record<string, string>)[route]!)
-    await data.reached
     const selector = 'main [data-slot="card-header"]'
-    await expect(page.locator(selector).first()).toBeVisible()
+    const header = page.locator(selector).first()
+    const edit = header.getByRole("button", { name: "Edit", exact: true })
+    let routeHeader: Awaited<ReturnType<typeof geometry>> | undefined
+    if (session) {
+      await session.reached
+      await expect(edit).toBeDisabled()
+      routeHeader = (await geometry(page, selector)).slice(0, 1)
+      session.release()
+    }
+    await data.reached
+    await expect(header).toBeVisible()
     await expectSeparatedSkeletons(page)
     const initial = (await geometry(page, selector))[0]!
+    if (routeHeader) sameGeometry(routeHeader, [initial])
     data.release()
     await expect(page.locator('[data-slot="dashboard-content-skeleton"]')).toHaveCount(0)
+    if (session) await expect(edit).toBeEnabled()
     const loaded = (await geometry(page, selector))[0]!
-    // Data determines row counts and heights; page gutters and card insets must stay fixed.
+    // The card body can grow with its data; this header should keep its bounds and insets.
     expect(Math.abs(loaded.height - initial.height)).toBeLessThanOrEqual(1)
     expect(Math.abs(loaded.y - initial.y)).toBeLessThanOrEqual(1)
     expect(loaded.x).toBe(initial.x)

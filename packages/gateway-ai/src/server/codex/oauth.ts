@@ -1,15 +1,12 @@
 import { getProvider, listProviders, upsertProvider } from "../store"
 import { listCodexCredentials } from "../codex-credentials"
 import type { Provider, ProviderApiKey } from "../../contracts/domain"
+import { CODEX_BASE_URL } from "../../contracts/codex"
 import { currentWorkspaceId } from "@rawroute/platform/server/workspace-context"
 
 const CODEX_PROVIDER_PREFIX = "codex"
 const CODEX_PROVIDER_NAME = "Codex OAuth"
 const codexProviderEnsureInflight = new Map<string, Promise<Provider>>()
-
-function codexBaseUrl() {
-  return "https://chatgpt.com/backend-api/codex"
-}
 
 export async function ensureCodexProvider(): Promise<Provider> {
   const workspaceId = currentWorkspaceId()
@@ -21,13 +18,13 @@ export async function ensureCodexProvider(): Promise<Provider> {
     const provider = existing || await upsertProvider({
       name: CODEX_PROVIDER_NAME,
       prefix: CODEX_PROVIDER_PREFIX,
-      baseUrl: codexBaseUrl(),
+      baseUrl: CODEX_BASE_URL,
       protocol: "openai-responses",
       authType: "bearer",
       headers: {},
       enabled: true,
     })
-    if (provider.protocol !== "openai-responses" || provider.authType !== "bearer" || provider.baseUrl !== codexBaseUrl()) {
+    if (provider.protocol !== "openai-responses" || provider.authType !== "bearer" || provider.baseUrl !== CODEX_BASE_URL) {
       throw new Error(`Provider prefix ${CODEX_PROVIDER_PREFIX} is already configured for a different upstream.`)
     }
 
