@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, jest, test } from "bun:test"
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { createRequestLogSchema } from "../../packages/gateway-ai/src/server/request-log-schema"
 import { createServiceTierSchema } from "../../packages/gateway-ai/src/server/service-tier-schema"
@@ -32,7 +32,7 @@ beforeEach(async () => {
   Object.assign(process.env, { SQLITE_PATH: file, RAWROUTE_DATA_DIR: directory, STORAGE_BACKEND: "sqlite", NODE_ENV: "test", TIMEZONE: "UTC" })
   _resetMemoryBackend(); resetAnalyticsForTests()
 })
-afterEach(async () => { jest.useRealTimers(); await closeLocalDatabase(); if (directory) rmSync(directory, { recursive: true, force: true }) })
+afterEach(async () => { setSystemTime(); await closeLocalDatabase(); if (directory) rmSync(directory, { recursive: true, force: true }) })
 const scoped = <T>(id: string, fn: () => T) => runInWorkspace({ id, storageMode: "scoped" }, fn)
 function event(id: string, completedAt: string, extra: Partial<UsageEvent> = {}): UsageEvent {
   return { id, gatewayKeyId: "key", gatewayModelId: "coverage/model", protocol: "openai-chat", startedAt: completedAt, completedAt, status: 200, durationMs: 100, inputTokens: 10, outputTokens: 2, cacheReadTokens: 3, cacheCreationTokens: 1, totalTokens: 12, costMicros: 20, pricingConfidence: "exact", usageAvailable: true, usageCompleteness: "complete", ...extra }
@@ -191,7 +191,8 @@ test("canonical history is counted once at actual resolution; partial sources ar
 })
 
 test("unknown historical finance fails admission only for the affected key/window and surfaces null credit", async()=>{
-  jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-13T18:00:00.000Z"))
+  // Freeze the budget clock while letting SQLite's usage batch commit.
+  setSystemTime(new Date("2026-10-13T18:00:00.000Z"))
   const db=historicalFixture()
   source(db,"rawroute_workspaces/financial/usageRollups","unknown",{granularity:"daily",bucketStart:"2026-10-13T00:00:00.000Z",gatewayKeyId:"a",gatewayModelId:"coverage/model",requests:2,inputTokens:20,outputTokens:4,cacheReadTokens:0,cacheCreationTokens:0,totalTokens:24,costMicros:50,backfillSource:"ccs-usage-v2"})
   db.close();migrateUsageProjection(file,{timeZone:"UTC",apply:true,writersStopped:true})

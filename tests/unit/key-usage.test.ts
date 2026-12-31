@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, jest, test } from "bun:test"
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test"
 import { getBudgetAdminData, getDashboardPayload, getKeyUsagePayload, invalidateKeyUsageDetail, recordUsageEvent, resetAnalyticsForTests, setBudgetBypassEnabled, updateBudgetWindow, upsertBudget } from "../../packages/gateway-ai/src/server/analytics"
 import { closeLocalDatabase } from "../../packages/platform/src/server/database"
 import { runInWorkspace } from "../../packages/platform/src/server/workspace-context"
@@ -11,9 +11,10 @@ beforeEach(async () => {
   await closeLocalDatabase()
   Object.assign(process.env, { SQLITE_PATH: ":memory:", STORAGE_BACKEND: "memory", NODE_ENV: "test", TIMEZONE: "UTC" })
   _resetMemoryBackend(); resetAnalyticsForTests()
-  jest.useFakeTimers(); jest.setSystemTime(new Date("2026-10-16T12:00:00.000Z"))
+  // Freeze calendar windows without freezing the SQLite usage batch timer.
+  setSystemTime(new Date("2026-10-16T12:00:00.000Z"))
 })
-afterEach(async () => { jest.useRealTimers(); await closeLocalDatabase() })
+afterEach(async () => { setSystemTime(); await closeLocalDatabase() })
 
 function attempt(id: string, keyId: string, completedAt: string, costMicros: number): UsageEvent {
   return { id, gatewayKeyId: keyId, gatewayModelId: "model", protocol: "openai-chat", startedAt: completedAt, completedAt, status: 200, durationMs: 100, inputTokens: 100, outputTokens: 20, cacheReadTokens: 40, cacheCreationTokens: 0, totalTokens: 120, costMicros, pricingConfidence: "exact", usageAvailable: true }
