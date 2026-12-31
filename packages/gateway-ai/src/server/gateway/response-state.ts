@@ -241,7 +241,7 @@ export class ResponseStateCache {
               data.response_id = id
             }
             if (response) {
-              let store = phase === "OPEN" && canStore && !failed
+              let store = phase === "OPEN" && canStore && !failed && !invalid
               if (phase === "OPEN" && data.type === "response.completed") {
                 phase = "COMMITTING"
                 store = !!upstreamId && !invalid && !openTools.size && save(response)

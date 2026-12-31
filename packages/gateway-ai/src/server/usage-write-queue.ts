@@ -20,8 +20,7 @@ interface Pending<T, R> {
 
 export class MicroBatchQueue<T, R> {
   private pending: Pending<T, R>[] = []
-  private waiters: Array<() => void> = []
-  private reserved = 0
+  private waiters: Pending<T, R>[] = []
   private timer: ReturnType<typeof setTimeout> | undefined
   private flushing: Promise<void> | undefined
 
@@ -32,29 +31,15 @@ export class MicroBatchQueue<T, R> {
 
   get size() { return this.pending.length }
 
-  async enqueue(item: T): Promise<R> {
-    // Reserved slots stop thundering-herd waiters exceeding capacity.
-    while (this.pending.length + this.reserved >= this.options.maxQueue) {
-      // react-doctor-disable-next-line react-doctor/async-await-in-loop -- A wakeup is not a reservation; recheck capacity before admitting the item.
-      await new Promise<void>((resolve) => this.waiters.push(resolve))
-    }
-    this.reserved++
-    let released = false
-    const release = () => { if (!released) { released = true; this.reserved--; this.releaseWaiters() } }
-    try {
-      const result = this.enqueueReserved(item)
-      // Item is in pending now; holding the reservation too would
-      // double-count it against capacity. Release exactly once: a later
-      // commit failure must not release again (reserved went negative,
-      // over-admitting past maxQueue — Astra P2).
-      release()
-      return await result
-    } catch (error) { release(); throw error }
-  }
-
-  private enqueueReserved(item: T): Promise<R> {
+  enqueue(item: T): Promise<R> {
     return new Promise<R>((resolve, reject) => {
-      this.pending.push({ item, resolve, reject })
+      const entry = { item, resolve, reject }
+      if (this.pending.length >= this.options.maxQueue) {
+        this.waiters.push(entry)
+        return
+      }
+      this.pending.push(entry)
+      if (this.flushing) return // The active drain will take this entry.
       if (this.pending.length >= this.options.maxBatch) void this.flush()
       else this.schedule()
     })
@@ -70,28 +55,36 @@ export class MicroBatchQueue<T, R> {
   }
 
   /** Flush all currently queued items; safe to call concurrently. */
-  async flush(): Promise<void> {
+  flush(): Promise<void> {
     if (this.timer !== undefined) { clearTimeout(this.timer); this.timer = undefined }
     if (this.flushing) return this.flushing
-    this.flushing = (async () => {
-      while (this.pending.length) {
-        const batch = this.pending.splice(0, this.options.maxBatch)
-        this.releaseWaiters()
-        try {
-          // react-doctor-disable-next-line react-doctor/async-await-in-loop -- Settle each batch before starting the next to preserve commit order.
-          const results = await this.handler(batch.map((entry) => entry.item))
-          if (results.length !== batch.length) throw new Error("Micro-batch handler returned wrong result count.")
-          batch.forEach((entry, index) => entry.resolve(results[index]!))
-        } catch (error) {
-          batch.forEach((entry) => entry.reject(error))
-        }
+    if (!this.pending.length) return Promise.resolve()
+
+    const drain = Promise.withResolvers<void>()
+    this.flushing = drain.promise
+    const next = () => {
+      if (!this.pending.length) {
+        this.flushing = undefined
+        drain.resolve()
+        return
       }
-    })().finally(() => { this.flushing = undefined })
-    return this.flushing
+      const batch = this.pending.splice(0, this.options.maxBatch)
+      // Transfer each freed slot directly to the oldest waiter before the
+      // handler runs. No wakeups, double-counting or later release on failure.
+      for (const entry of this.waiters.splice(0, batch.length)) this.pending.push(entry)
+      void this.commit(batch).then(next)
+    }
+    next()
+    return drain.promise
   }
 
-  private releaseWaiters() {
-    const slots = Math.max(0, this.options.maxQueue - this.pending.length - this.reserved)
-    for (const wake of this.waiters.splice(0, slots)) wake()
+  private async commit(batch: Pending<T, R>[]) {
+    try {
+      const results = await this.handler(batch.map((entry) => entry.item))
+      if (results.length !== batch.length) throw new Error("Micro-batch handler returned wrong result count.")
+      batch.forEach((entry, index) => entry.resolve(results[index]!))
+    } catch (error) {
+      batch.forEach((entry) => entry.reject(error))
+    }
   }
 }

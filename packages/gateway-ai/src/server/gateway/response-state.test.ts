@@ -199,6 +199,7 @@ test("only the first completion claims storage and its history survives later fr
     bodies.push(JSON.parse(String(init?.body)))
     if (bodies.length > 1) return textResponse()
     return sse(nativeEvent("response.created", { response: created }) +
+      nativeEvent("response.in_progress", { response: created }) +
       nativeEvent("response.completed", { response: terminal }) +
       nativeEvent("response.completed", { response: duplicate }) +
       nativeEvent("response.in_progress", { response: created }) +
@@ -210,6 +211,7 @@ test("only the first completion claims storage and its history survives later fr
   expect(id).toMatch(/^resp_rr_/)
   expect(events).toMatchObject([
     { type: "response.created", response: { id, store: true } },
+    { type: "response.in_progress", response: { id, store: true } },
     { type: "response.completed", response: { id, store: true, output: terminal.output } },
     { type: "response.completed", response: { id, store: false, output: duplicate.output } },
     { type: "response.in_progress", response: { id, store: false } },
@@ -218,6 +220,30 @@ test("only the first completion claims storage and its history survives later fr
   const next = await send({ model: name, input: [toolResult], previous_response_id: id, store: false })
   expect(next.status).toBe(200)
   expect(bodies[1].input).toEqual([inputItem, toolCall, toolResult])
+})
+
+test("a failed stream never advertises storage on later progress or completion", async () => {
+  const { name } = await setup("openai-responses")
+  let dispatched = 0
+  globalThis.fetch = Object.assign(async () => {
+    dispatched++
+    return sse(nativeEvent("response.failed", { response: { ...terminal, status: "failed" } }) +
+      nativeEvent("response.in_progress", { response: { ...terminal, status: "in_progress", output: [], store: true } }) +
+      nativeEvent("response.completed", { response: { ...terminal, store: true } }))
+  }, { preconnect: originalFetch.preconnect })
+  const stream = await send({ model: name, input: [inputItem], store: true, stream: true })
+  const events = parseEvents(await stream.text())
+  const id = events[0].response.id
+  expect(id).toMatch(/^resp_rr_/)
+  expect(events).toMatchObject([
+    { type: "response.failed", response: { id, store: false } },
+    { type: "response.in_progress", response: { id, store: false } },
+    { type: "response.completed", response: { id, store: false } },
+  ])
+  const denied = await send({ model: name, input: [toolResult], previous_response_id: id })
+  expect(denied.status).toBe(404)
+  expect((await denied.json()).error.code).toBe("previous_response_not_found")
+  expect(dispatched).toBe(1)
 })
 
 test("a failed stream cannot claim storage on a later completion or its duplicate", async () => {
