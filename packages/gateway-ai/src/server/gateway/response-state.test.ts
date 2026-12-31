@@ -190,6 +190,58 @@ test("incomplete, malformed, and unclosed tool SSE streams never become replayab
   }
 })
 
+test("only the first completion claims storage and its history survives later frames", async () => {
+  const { name } = await setup("openai-responses")
+  const bodies: Record<string, unknown>[] = []
+  const created = { ...terminal, status: "in_progress", output: [] }
+  const duplicate = { ...terminal, store: true, output: [{ ...toolCall, arguments: "{}" }] }
+  globalThis.fetch = (async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)))
+    if (bodies.length > 1) return textResponse()
+    return sse(nativeEvent("response.created", { response: created }) +
+      nativeEvent("response.completed", { response: terminal }) +
+      nativeEvent("response.completed", { response: duplicate }) +
+      nativeEvent("response.in_progress", { response: created }) +
+      nativeEvent("response.failed", { response: { ...terminal, status: "failed" } }))
+  }) as typeof fetch
+  const stream = await send({ model: name, input: [inputItem], store: true, stream: true })
+  const events = parseEvents(await stream.text())
+  const id = events[0].response.id
+  expect(id).toMatch(/^resp_rr_/)
+  expect(events).toMatchObject([
+    { type: "response.created", response: { id, store: true } },
+    { type: "response.completed", response: { id, store: true, output: terminal.output } },
+    { type: "response.completed", response: { id, store: false, output: duplicate.output } },
+    { type: "response.in_progress", response: { id, store: false } },
+    { type: "response.failed", response: { id, store: false } },
+  ])
+  const next = await send({ model: name, input: [toolResult], previous_response_id: id, store: false })
+  expect(next.status).toBe(200)
+  expect(bodies[1].input).toEqual([inputItem, toolCall, toolResult])
+})
+
+test("a failed stream cannot claim storage on a later completion or its duplicate", async () => {
+  const { name } = await setup("openai-responses")
+  const complete = nativeEvent("response.completed", { response: { ...terminal, store: true } })
+  let dispatched = 0
+  globalThis.fetch = Object.assign(async () => {
+    dispatched++
+    return sse(nativeEvent("response.failed", { response: { ...terminal, status: "failed" } }) + complete + complete)
+  }, { preconnect: originalFetch.preconnect })
+  const stream = await send({ model: name, input: [inputItem], store: true, stream: true })
+  const events = parseEvents(await stream.text())
+  const id = events[0].response.id
+  expect(id).toMatch(/^resp_rr_/)
+  expect(events).toMatchObject([
+    { type: "response.failed", response: { id, store: false } },
+    { type: "response.completed", response: { id, store: false } },
+    { type: "response.completed", response: { id, store: false } },
+  ])
+  const denied = await send({ model: name, input: [toolResult], previous_response_id: id, store: false })
+  expect(denied.status).toBe(404)
+  expect(dispatched).toBe(1)
+})
+
 test("combo state stays on the resolved member and does not dispatch when the route changes", async () => {
   const first = await setup("openai-responses", "first")
   const second = await setup("openai-responses", "second")

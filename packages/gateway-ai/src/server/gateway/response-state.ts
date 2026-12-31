@@ -195,15 +195,11 @@ export class ResponseStateCache {
       },
       stream(source: ReadableStream<Uint8Array>) {
         let pending = ""
-        let terminal: { event: string; data: Json; response: Json } | undefined
         let invalid = false
         let ended = false
         let upstreamId: string | undefined
-        // OPEN -> COMMITTING -> COMMITTED|FAILED at the terminal event:
-        // state is committed (or rejected) before response.completed is
-        // enqueued, instead of holding the terminal event until upstream
-        // close (finding #3). Frames after the terminal event are forwarded
-        // but cannot revoke a committed response.
+        // Commit or reject the first response.completed payload before forwarding it.
+        // Later frames are still forwarded, but cannot change history or claim storage.
         let phase: "OPEN" | "COMMITTING" | "COMMITTED" | "FAILED" = "OPEN"
         const openTools = new Set<string>()
         const decoder = new TextDecoder("utf-8", { fatal: true })
@@ -228,7 +224,7 @@ export class ResponseStateCache {
               continue
             }
             const failed = ["error", "response.failed", "response.incomplete", "response.cancelled", "response.canceled"].includes(data.type) || data.error != null
-            if (ended || terminal || failed) invalid = true
+            if (ended || phase !== "OPEN" || failed) invalid = true
             const item = object(data.item)
             if (item?.type === "function_call" || item?.type === "custom_tool_call") {
               if (typeof item.id !== "string" || openTools.size >= 2048) invalid = true
@@ -239,20 +235,21 @@ export class ResponseStateCache {
             if (response) {
               if (typeof response.id !== "string" || (upstreamId !== undefined && response.id !== upstreamId)) invalid = true
               else upstreamId = response.id
-              data.response = rewrite(response, canStore && !failed)
             } else if (data.type === "response.completed") invalid = true
             if (typeof data.response_id === "string") {
               if (upstreamId !== undefined && data.response_id !== upstreamId && data.response_id !== id) invalid = true
               data.response_id = id
             }
-            if (!terminal && data.type === "response.completed" && response) {
-              terminal = { event: event.event, data, response }
-              phase = "COMMITTING"
-              const stored = !!upstreamId && !invalid && !openTools.size && save(response)
-              phase = stored ? "COMMITTED" : "FAILED"
-              data.response = rewrite(response, stored)
-              write(render(event.event, data))
-            } else write(render(event.event, data))
+            if (response) {
+              let store = phase === "OPEN" && canStore && !failed
+              if (phase === "OPEN" && data.type === "response.completed") {
+                phase = "COMMITTING"
+                store = !!upstreamId && !invalid && !openTools.size && save(response)
+                phase = store ? "COMMITTED" : "FAILED"
+              }
+              data.response = rewrite(response, store)
+            }
+            write(render(event.event, data))
           }
           if (pending.length > maxFrameLength) throw new Error("Responses event exceeds gateway state framing limit.")
         }
