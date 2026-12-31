@@ -519,12 +519,16 @@ function usageWriteQueue() {
     const inserted = new Array<boolean>(writes.length).fill(false)
     await db().runTransaction(async (transaction) => {
       const seen = new Set<string>()
-      for (const [index, write] of writes.entries()) {
+      const candidates = writes.flatMap((write, index) => {
         const reference = db().collection(write.collectionPath).doc(write.event.id)
-        if (seen.has(reference.path)) continue
+        if (seen.has(reference.path)) return []
         seen.add(reference.path)
-        if ((await transaction.get(reference)).exists) continue
-        transaction.create(reference, write.event)
+        return [{ reference, event: write.event, index }]
+      })
+      const snapshots = await Promise.all(candidates.map(({ reference }) => transaction.get(reference)))
+      for (const [position, { reference, event, index }] of candidates.entries()) {
+        if (snapshots[position]!.exists) continue
+        transaction.create(reference, event)
         inserted[index] = true
       }
     })

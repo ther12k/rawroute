@@ -35,6 +35,7 @@ export class MicroBatchQueue<T, R> {
   async enqueue(item: T): Promise<R> {
     // Reserved slots stop thundering-herd waiters exceeding capacity.
     while (this.pending.length + this.reserved >= this.options.maxQueue) {
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop -- A wakeup is not a reservation; recheck capacity before admitting the item.
       await new Promise<void>((resolve) => this.waiters.push(resolve))
     }
     this.reserved++
@@ -77,6 +78,7 @@ export class MicroBatchQueue<T, R> {
         const batch = this.pending.splice(0, this.options.maxBatch)
         this.releaseWaiters()
         try {
+          // react-doctor-disable-next-line react-doctor/async-await-in-loop -- Settle each batch before starting the next to preserve commit order.
           const results = await this.handler(batch.map((entry) => entry.item))
           if (results.length !== batch.length) throw new Error("Micro-batch handler returned wrong result count.")
           batch.forEach((entry, index) => entry.resolve(results[index]!))

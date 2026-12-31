@@ -85,12 +85,21 @@ test("concurrent usage writes atomically account spend and deduplicate events", 
   }
   const context = { usageStartAt: "2026-10-13T00:00:00.000Z", windowEnd: "2026-10-14T00:00:00.000Z" }
   await runInWorkspace({ id: "atomic-usage", storageMode: "scoped" }, async () => {
-    await Promise.all(Array.from({ length: 20 }, (_, index) => recordUsageEvent({ ...event, id: `event-${index % 10}` }, context)))
+    await Promise.all(Array.from({ length: 20 }, (_, index) => recordUsageEvent({
+      ...event, id: `event-${index % 10}`, costMicros: index < 10 ? event.costMicros : 999,
+    }, context)))
+    // Mix an already-committed ID with a new one in the next batch.
+    await Promise.all([
+      recordUsageEvent({ ...event, id: "event-0", costMicros: 999 }, context),
+      recordUsageEvent({ ...event, id: "event-10" }, context),
+    ])
     const root = db.collection("rawroute_workspaces").doc("atomic-usage")
-    expect((await root.collection("usageEvents").get()).size).toBe(10)
+    const events = await root.collection("usageEvents").get()
+    expect(events.size).toBe(11)
+    expect(events.docs.map(doc => doc.data().costMicros)).toEqual(Array(11).fill(event.costMicros))
     const counters = await root.collection("budgetCounters").get()
     expect(counters.size).toBe(0)
-    expect((await queryLocalUsageRange("atomic-usage", context.usageStartAt, context.windowEnd)).totals).toMatchObject({ requests: 10, costMicros: 1230, successfulCostMicros: 1230 })
+    expect((await queryLocalUsageRange("atomic-usage", context.usageStartAt, context.windowEnd)).totals).toMatchObject({ requests: 11, costMicros: 1353, successfulCostMicros: 1353 })
   })
 })
 
