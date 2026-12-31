@@ -260,11 +260,15 @@ for (const [protocol, path, reported, expected] of [
   })
 }
 
+function completedResponsesProbe() {
+  return new Response('event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n', { headers: { "content-type": "text/event-stream" } })
+}
+
 test("tests combo member policies with a streaming probe", async () => {
   mocks.listProviders.mockResolvedValue([{ id: "p", name: "Provider", prefix: "p", baseUrl: "https://api.example.com", protocol: "openai-responses", authType: "bearer", headers: {}, enabled: true }])
   mocks.listModels.mockResolvedValue([{ id: "a", providerId: "p", gatewayModelId: "p/a", name: "A", upstreamModel: "a", enabled: true, createdAt: new Date().toISOString() }])
   mocks.listProviderApiKeys.mockResolvedValue([{ id: "key", providerId: "p", name: "Key", key: "secret", enabled: true, createdAt: new Date().toISOString() }])
-  spyOn(fetchTarget, "fetch").mockImplementation(mock(async () => new Response("data: {}\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })))
+  spyOn(fetchTarget, "fetch").mockImplementation(mock(async () => completedResponsesProbe()))
 
   const result = await testComboMemberPolicy({ modelId: "p/a", reasoning: { mode: "inherit" }, customPayload: { diffusing: true } })
 
@@ -277,7 +281,7 @@ test("combo member probe uses the provider-default reasoning policy", async () =
   mocks.listProviders.mockResolvedValue([{ id: "p", name: "Provider", prefix: "p", baseUrl: "https://api.example.com", protocol: "openai-responses", authType: "bearer", headers: {}, enabled: true, reasoningSummaries: true }])
   mocks.listModels.mockResolvedValue([{ id: "a", providerId: "p", gatewayModelId: "p/a", name: "A", upstreamModel: "a", enabled: true, createdAt: new Date().toISOString() }])
   mocks.listProviderApiKeys.mockResolvedValue([{ id: "key", providerId: "p", name: "Key", key: "secret", enabled: true, createdAt: new Date().toISOString() }])
-  spyOn(fetchTarget, "fetch").mockImplementation(mock(async () => new Response("data: {}\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })))
+  spyOn(fetchTarget, "fetch").mockImplementation(mock(async () => completedResponsesProbe()))
 
   const result = await testComboMemberPolicy({ modelId: "p/a", reasoning: { mode: "provider-default" }, serviceTier: "fast" })
 
@@ -291,7 +295,7 @@ test("combo probe forwards custom reasoning efforts", async () => {
   mocks.listProviders.mockResolvedValue([{ id: "p", name: "Provider", prefix: "p", baseUrl: "https://api.example.com", protocol: "openai-responses", authType: "bearer", headers: {}, enabled: true }])
   mocks.listModels.mockResolvedValue([{ id: "a", providerId: "p", gatewayModelId: "p/a", name: "A", upstreamModel: "a", enabled: true }])
   mocks.listProviderApiKeys.mockResolvedValue([{ id: "key", providerId: "p", name: "Key", key: "secret", enabled: true }])
-  spyOn(fetchTarget, "fetch").mockImplementation(mock(async () => new Response("data: {}\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })))
+  spyOn(fetchTarget, "fetch").mockImplementation(mock(async () => completedResponsesProbe()))
   const result = await testComboMemberPolicy({ modelId: "p/a", reasoning: { mode: "override", effort: "custom" } })
   expect(result.status).toBe("verified")
   const forwarded = JSON.parse(String((globalThis.fetch as unknown as ReturnType<typeof mock>).mock.calls[0]?.[1]?.body))
@@ -443,7 +447,8 @@ test("returns 429 when budget reservation is denied", async () => {
 
   expect(response.status).toBe(429)
   expect(response.headers.get("retry-after")).toBe("1")
-  await expect(response.json()).resolves.toEqual({ error: { message: "Weekly budget exceeded." } })
+  expect(response.headers.get("x-rawroute-retryable")).toBe("0")
+  await expect(response.json()).resolves.toEqual({ error: { message: "Weekly budget exceeded.", retryable: false } })
   expect(mocks.recordLog).toHaveBeenCalledWith("gateway.budget.admission.denied", {
     apiKeyId: "gateway-key",
     status: 429,
@@ -657,7 +662,8 @@ test("does not expose a synthetic cooldown or non-limit Retry-After to clients",
 
   expect(response.status).toBe(503)
   expect(response.headers.has("retry-after")).toBe(false)
-  await expect(response.json()).resolves.toEqual({ error: { code: "upstream_unavailable", message: "Upstream routing is temporarily unavailable." } })
+  expect(response.headers.get("x-rawroute-retryable")).toBe("1")
+  await expect(response.json()).resolves.toEqual({ error: { code: "upstream_unavailable", message: "Upstream routing is temporarily unavailable.", retryable: true } })
 })
 
 test("does not expose Codex cooldown retry instructions", async () => {

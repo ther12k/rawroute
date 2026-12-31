@@ -1,5 +1,5 @@
 import "../../apps/console/src/server/composition"
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
+import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test"
 import { testsInWorkspace } from "../helpers/workspace-test"
 const workspaceTest = testsInWorkspace("default")
 import { _resetMemoryBackend, createApiKey, upsertAlias, upsertCombo, upsertModel, upsertProvider } from "../../packages/gateway-ai/src/server/store"
@@ -201,58 +201,69 @@ for (const stream of [false, true]) {
   })
 }
 
-workspaceTest("no-auth streaming accounting follows byte progress and settles after five minutes", async () => {
+workspaceTest("byte progress keeps a no-auth stream alive beyond the five-minute idle limit", async () => {
   const model = await pricedModel("progress")
   const key = await createApiKey("Stream key")
   await upsertBudget({ apiKeyId: key.id, weeklyLimitMicros: 1000, enabled: true })
   let controller!: ReadableStreamDefaultController<Uint8Array>
   upstream.mockImplementation(async () => new Response(new ReadableStream<Uint8Array>({ start(value) { controller = value } }), { headers: { "content-type": "text/event-stream" } }))
-  let now = Date.now()
-  const clock = spyOn(Date, "now").mockImplementation(() => now)
+  jest.useFakeTimers()
   try {
     const response = await proxyGatewayRequest(new Request("http://localhost/v1/responses", { method: "POST", headers: { authorization: `Bearer ${key.key}`, "content-type": "application/json" }, body: JSON.stringify({ model: model.gatewayModelId, input: "Hello", stream: true }) }))
+    expect(response.status).toBe(200)
     const parts = [": first\n\n", ": second\n\n", 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":1}}}\n\n']
-    const client = response.text()
+    const reader = response.body!.getReader()
+    const encoder = new TextEncoder()
     for (const part of parts) {
-      now += 200_000
-      controller.enqueue(new TextEncoder().encode(part))
-      await new Promise(resolve => setTimeout(resolve, 0))
+      jest.advanceTimersByTime(200_000)
+      const bytes = encoder.encode(part)
+      controller.enqueue(bytes)
+      expect(await reader.read()).toEqual({ done: false, value: bytes })
     }
     controller.close()
-    expect(await client).toBe(parts.join(""))
+    expect((await reader.read()).done).toBe(true)
     await drainBackgroundTasks()
     expect(activeGatewayExecutions()).toBe(0)
     expect((await getBudgetRows()).find(row => row.apiKeyId === key.id)?.spentMicros).toBe(3)
     const events = (await listRequestLogs(logQuery())).events
     expect(events).toHaveLength(1)
     expect(events[0]).toMatchObject({ status: 200, inputTokens: 2, outputTokens: 1, costMicros: 3 })
-  } finally { clock.mockRestore() }
+  } finally { jest.useRealTimers() }
 })
 
-workspaceTest("stalled accounting settles while its client tee remains open", async () => {
+workspaceTest("idle timeout cancels the client stream and settles accounting without upstream EOF", async () => {
   const model = await pricedModel("stall")
   const key = await createApiKey("Stalled stream key")
   await upsertBudget({ apiKeyId: key.id, weeklyLimitMicros: 1000, enabled: true })
   let controller!: ReadableStreamDefaultController<Uint8Array>
-  upstream.mockImplementation(async () => new Response(new ReadableStream<Uint8Array>({ start(value) { controller = value } }), { headers: { "content-type": "text/event-stream" } }))
-  let now = Date.now()
-  const clock = spyOn(Date, "now").mockImplementation(() => now)
+  let upstreamCancelled = false
+  upstream.mockImplementation(async () => new Response(new ReadableStream<Uint8Array>({
+    start(value) { controller = value },
+    cancel() { upstreamCancelled = true },
+  }), { headers: { "content-type": "text/event-stream" } }))
+  jest.useFakeTimers()
   try {
     const response = await proxyGatewayRequest(new Request("http://localhost/v1/responses", { method: "POST", headers: { authorization: `Bearer ${key.key}`, "content-type": "application/json" }, body: JSON.stringify({ model: model.gatewayModelId, input: "Hello", stream: true }) }))
-    const client = response.text()
-    now += 300_001
+    expect(response.status).toBe(200)
+    const reader = response.body!.getReader()
+    jest.advanceTimersByTime(299_999)
     controller.enqueue(new Uint8Array())
-    const settled = await Promise.race([drainBackgroundTasks().then(() => true), new Promise<false>(resolve => setTimeout(() => resolve(false), 1000))])
-    expect(settled).toBe(true)
+    expect(await reader.read()).toEqual({ done: false, value: new Uint8Array() })
+    expect(upstreamCancelled).toBe(false)
+    expect(activeGatewayExecutions()).toBe(1)
+
+    // Empty chunks don't reset the five-minute watchdog. Keep the upstream
+    // open and the client waiting while the actual timer fires.
+    const pendingRead = expect(reader.read()).rejects.toThrow("Provider response stream idle timeout.")
+    jest.advanceTimersByTime(1)
+    await pendingRead
+    await drainBackgroundTasks()
+    expect(upstreamCancelled).toBe(true)
     expect(activeGatewayExecutions()).toBe(0)
     const events = (await listRequestLogs(logQuery())).events
     expect(events).toHaveLength(1)
     expect(events[0]?.status).toBe(502)
-    const remaining = ": still open\n\n"
-    controller.enqueue(new TextEncoder().encode(remaining))
-    controller.close()
-    expect(await client).toBe(remaining)
-  } finally { clock.mockRestore() }
+  } finally { jest.useRealTimers() }
 })
 
 workspaceTest("alias routing records the actual model and names before later configuration changes", async () => {

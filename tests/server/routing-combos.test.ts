@@ -48,11 +48,15 @@ workspaceTest("one-model aliases can grow into fallback combos and reject empty 
   expect((await listCombos())[0].members).toHaveLength(2)
 })
 
+function completedChatProbe() {
+  return new Response('data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })
+}
+
 workspaceTest("preserves a legacy unconfigured tier on ordinary save without allowing new selections", async () => {
   const provider = await upsertProvider({ name: "Fast provider", prefix: "fast", baseUrl: "https://example.test/v1", protocol: "openai-chat", authType: "none", enabled: true })
   const model = await upsertModel(provider.id, { name: "Fast model", gatewayModelId: "fast/model", upstreamModel: "model", enabled: true })
   const originalFetch = globalThis.fetch
-  globalThis.fetch = (async () => new Response("data: {}\n\n", { headers: { "content-type": "text/event-stream" } })) as unknown as typeof fetch
+  globalThis.fetch = Object.assign(async () => completedChatProbe(), { preconnect: originalFetch.preconnect })
   try {
     expect((await save([{ modelId: model.gatewayModelId, serviceTier: "fast" }])).status).toBe(400)
     const existing = await upsertCombo({ combo: "my-model", name: "My model", members: [{ modelId: model.gatewayModelId, serviceTier: "fast" }] })
@@ -74,7 +78,10 @@ workspaceTest("configured tier names matching policy modes save and reach the pr
   await saveModelPricingVersion({ modelId: model.id, rates, contextTiers: [], serviceTiers: ["inherit", "provider-default"].map(serviceTier => ({ serviceTier, ...rates, contextTiers: [] })) })
   const originalFetch = globalThis.fetch
   const sent: string[] = []
-  globalThis.fetch = (async (_input, init) => { sent.push(JSON.parse(String(init?.body)).service_tier); return new Response("data: {}\n\n", { headers: { "content-type": "text/event-stream" } }) }) as typeof fetch
+  globalThis.fetch = Object.assign(async (...[, init]: Parameters<typeof fetch>) => {
+    sent.push(JSON.parse(String(init?.body)).service_tier)
+    return completedChatProbe()
+  }, { preconnect: originalFetch.preconnect })
   try {
     for (const tier of ["inherit", "provider-default"]) {
       const response = await save([{ modelId: model.gatewayModelId, serviceTier: `tier:${tier}` }], (await listCombos())[0]?.id)

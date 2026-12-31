@@ -22,15 +22,24 @@ test("full batch flushes immediately without waiting for delay", async () => {
   expect(batches).toEqual([[1, 2]])
 })
 
-test("handler failure rejects every waiter in the batch, queue keeps working", async () => {
-  let fail = true
+test("a failing batch rejects every entry before the next batch starts", async () => {
+  const firstCommit = Promise.withResolvers<void>()
+  const batches: number[][] = []
   const queue = new MicroBatchQueue<number, number>(async (items) => {
-    if (fail) throw new Error("commit failed")
+    batches.push(items)
+    if (items[0] === 1) await firstCommit.promise
     return items
-  }, { maxBatch: 64, maxQueue: 1024, flushDelayMs: 1 })
-  await expect(queue.enqueue(1)).rejects.toThrow("commit failed")
-  fail = false
-  expect(await queue.enqueue(2)).toBe(2)
+  }, { maxBatch: 2, maxQueue: 2, flushDelayMs: 60_000 })
+  const first = Promise.allSettled([queue.enqueue(1), queue.enqueue(2)])
+  const next = Promise.all([queue.enqueue(3), queue.enqueue(4), queue.enqueue(5)])
+  expect(batches).toEqual([[1, 2]])
+  expect(queue.size).toBe(2)
+
+  const error = new Error("commit failed")
+  firstCommit.reject(error)
+  expect(await first).toEqual([{ status: "rejected", reason: error }, { status: "rejected", reason: error }])
+  expect(await next).toEqual([3, 4, 5])
+  expect(batches).toEqual([[1, 2], [3, 4], [5]])
 })
 
 test("backpressure: enqueue waits at capacity instead of growing unbounded", async () => {
@@ -79,7 +88,43 @@ test("backpressure: many waiters never exceed capacity", async () => {
   expect(maxSize).toBeLessThanOrEqual(2)
 })
 
-test("commit failure releases reservation exactly once (64 rejected, capacity intact)", async () => {
+test("freed slots go to FIFO waiters before new callers can claim them", async () => {
+  const firstCommit = Promise.withResolvers<void>()
+  const secondCommit = Promise.withResolvers<void>()
+  const secondStarted = Promise.withResolvers<void>()
+  const batches: number[][] = []
+  let late: Promise<number> | undefined
+  const queue = new MicroBatchQueue<number, number>(async (items) => {
+    batches.push(items)
+    if (items[0] === 1) await firstCommit.promise
+    if (items[0] === 3) {
+      late = queue.enqueue(9)
+      secondStarted.resolve()
+      await secondCommit.promise
+    }
+    return items
+  }, { maxBatch: 2, maxQueue: 3, flushDelayMs: 60_000 })
+  const writes = Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map(item => queue.enqueue(item)))
+  const drain = queue.flush()
+  expect(queue.size).toBe(3)
+  expect(batches).toEqual([[1, 2]])
+
+  firstCommit.resolve()
+  await secondStarted.promise
+  // Two freed slots belong to 6 and 7; 8 and the newcomer must still wait.
+  expect(queue.size).toBe(3)
+  expect(queue.flush()).toBe(drain)
+  expect(batches).toEqual([[1, 2], [3, 4]])
+
+  secondCommit.resolve()
+  await drain
+  expect(await writes).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+  expect(await late).toBe(9)
+  expect(queue.size).toBe(0)
+  expect(batches).toEqual([[1, 2], [3, 4], [5, 6], [7, 8], [9]])
+})
+
+test("commit failure does not free extra slots (64 rejected, capacity intact)", async () => {
   let fail = true
   let release!: () => void
   const gate = new Promise<void>((resolve) => { release = resolve })
